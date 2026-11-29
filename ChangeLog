@@ -2,6 +2,10 @@ Easy-RSA 3 ChangeLog
 
 3.2.8 (TBD)
 
+   * Add EASYRSA_TEXT_ON|EASYRSA_TEXT_OFF to vars.example & built-in
+     (99f5ef0) (#1494)
+   * Remove command option 'text' from gen-req
+     (260b1bc) (#1494)
    * Rename internal variable EASYRSA_FORCE_VARS to force_vars
      (4403758) (#1492)
    * Rename internal variable EASYRSA_ALIAS_DAYS to alias_days
