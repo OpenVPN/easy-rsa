@@ -231,8 +231,7 @@ Usage: easyrsa [ OPTIONS.. ] <COMMAND> <TARGET> [ cmd-opts.. ]"
 
 		opts="
       * nopass  - Do not encrypt the private key (Default: encrypted)
-                  (Equivalent to global option '--nopass|--no-pass')
-      * text    - Include certificate text in request"
+                  (Equivalent to global option '--nopass|--no-pass')"
 	;;
 	sign|sign-req)
 		text="
@@ -2200,9 +2199,6 @@ Run easyrsa without commands for usage and commands."
 	# function opts support
 	while [ "$1" ]; do
 		case "$1" in
-			text)
-				text=1
-				;;
 			nopass)
 				[ "$prohibit_no_pass" ] || EASYRSA_NO_PASS=1
 				;;
@@ -2311,7 +2307,6 @@ $EASYRSA_EXTRA_EXTS"
 		-out "$req_out_tmp" \
 		${ssl_batch:+ -batch} \
 		${EASYRSA_TEXT_ON:+ -text} \
-		${text:+ -text} \
 		${EASYRSA_NO_PASS:+ "$no_password"} \
 		${EASYRSA_PASSOUT:+ -passout "$EASYRSA_PASSOUT"} \
 		# EOL
