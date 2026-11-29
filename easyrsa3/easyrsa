@@ -6795,6 +6795,13 @@ fi
 #set_var	EASYRSA_EKU_CRIT	1
 #set_var	EASYRSA_SAN_CRIT	1
 
+# Over-ride OpenSSL default output for human readable text
+# in certificates and requests. For fine-grain control use
+# global options --text or --notext.
+#
+#set_var	EASYRSA_TEXT_ON		1
+#set_var	EASYRSA_TEXT_OFF	1
+
 # Disable automatic inline files
 #
 #set_var	EASYRSA_NO_INLINE	1
