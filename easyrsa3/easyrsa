@@ -84,7 +84,7 @@ Certificate & Request options: (these impact cert/req field values)
 --ku-crit       : Add X509 'keyUsage = critical' attribute.
 --eku-crit      : Add X509 'extendedKeyUsage = critical' attribute.
 
---new-subject='SUBJECT'
+--new-subj='SUBJECT'
                 : Specify a new subject field to sign a request with.
                   For more info and syntax, see: 'easyrsa help subject'
 
@@ -166,13 +166,15 @@ Command list:
 # Commands are TAB indented, while text is SPACE indented.
 # 'case' indentation is minimalistic.
 cmd_help() {
-	easyrsa_help_title="\
+	text_only=
+	help_text=
+	help_opts=
+	print "
 Usage: easyrsa [ OPTIONS.. ] <COMMAND> <TARGET> [ cmd-opts.. ]"
-	unset -v text err_text opts text_only
 
 	case "$1" in
 	init-pki|clean-all)
-		text="
+		help_text="
 * init-pki [ cmd-opts ]
 
       Removes & re-initializes the PKI directory for a new PKI
@@ -185,27 +187,28 @@ Usage: easyrsa [ OPTIONS.. ] <COMMAND> <TARGET> [ cmd-opts.. ]"
         $ easyrsa --use-algo=ed --curve=ed448 init-pki
 
       Note: cmd-opts take priority over '--' global options"
-		opts="
+
+		help_opts="
       * Optional algorithm 'ec' or 'ed'  (Default: rsa)
       * Optional curve name (Default: None, secp384r1 or ed25519)"
 	;;
 	self-sign*)
-		text="
+		help_text="
 * self-sign-server|self-sign-client <file_name_base> [ cmd-opts ]
 
       Creates a new self-signed server|client key pair"
 
-		opts="
+		help_opts="
       * nopass  - Do not encrypt the private key (Default: encrypted)
                   (Equivalent to global option '--nopass|--no-pass')"
 	;;
 	build-ca)
-		text="
+		help_text="
 * build-ca [ cmd-opts ]
 
       Creates a new CA"
 
-		opts="
+		help_opts="
       * rawca   - ONLY use SSL binary to input CA password
                   (Equivalent to global option '--rawca|--raw-ca')
 
@@ -216,25 +219,25 @@ Usage: easyrsa [ OPTIONS.. ] <COMMAND> <TARGET> [ cmd-opts.. ]"
         intca     (default is a root CA)"
 	;;
 	gen-dh)
-		text="
+		help_text="
 * gen-dh
 
       Generates DH (Diffie-Hellman) parameters file"
 	;;
 	gen-req)
-		text="
+		help_text="
 * gen-req <file_name_base> [ cmd-opts ]
 
       Generate a standalone-private-key and certificate-signing-request
 
       This request is suitable for sending to a remote CA for signing."
 
-		opts="
+		help_opts="
       * nopass  - Do not encrypt the private key (Default: encrypted)
                   (Equivalent to global option '--nopass|--no-pass')"
 	;;
 	sign|sign-req)
-		text="
+		help_text="
 * sign-req <type> <file_name_base> [ cmd-opts ]
 
       Sign a certificate request of the defined type.
@@ -245,12 +248,13 @@ Usage: easyrsa [ OPTIONS.. ] <COMMAND> <TARGET> [ cmd-opts.. ]"
 
       This request file must exist in the reqs/ dir and have a .req file
       extension. See 'import-req' for importing from other sources."
-		opts="
+
+		help_opts="
       * newsubj  - Replace subject. See 'help subject'.
       * preserve - Use the DN-field order of the CSR not the CA."
 	;;
 	build|build-client-full|build-server-full|build-serverClient-full)
-		text="
+		help_text="
 * build-client-full <file_name_base> [ cmd-opts ]
 * build-server-full <file_name_base> [ cmd-opts ]
 * build-serverClient-full <file_name_base> [ cmd-opts ]
@@ -259,18 +263,18 @@ Usage: easyrsa [ OPTIONS.. ] <COMMAND> <TARGET> [ cmd-opts.. ]"
 
       This mode uses the <file_name_base> as the X509 commonName."
 
-		opts="
+		help_opts="
       * nopass  - Do not encrypt the private key (Default: encrypted)
                   (Equivalent to global option '--nopass|--no-pass')"
 	;;
 	inline)
-		text="
+		help_text="
 * inline <file_name_base>
 
       Create inline file for <file_name_base>."
 	;;
 	revoke*)
-		text="
+		help_text="
 * revoke <file_name_base> [ reason ]
 
       Revoke a certificate specified by the <file_name_base>,
@@ -309,12 +313,13 @@ Usage: easyrsa [ OPTIONS.. ] <COMMAND> <TARGET> [ cmd-opts.. ]"
 
         All 'revoke' commands archive the specified certificate
         by serial number."
-		opts="
+
+		help_opts="
       * [ reason ]${NL}
       Values accepted for option [ reason ]: Details above."
 	;;
 	expire)
-		text="
+		help_text="
 * expire <file_name_base>
 
       Move a certificate specified by <file_name_base>
@@ -323,7 +328,7 @@ Usage: easyrsa [ OPTIONS.. ] <COMMAND> <TARGET> [ cmd-opts.. ]"
       Allows an existing request to be signed again."
 	;;
 	renew-ca)
-		text="
+		help_text="
 * renew-ca
 
       Renew CA certificate.
@@ -333,19 +338,19 @@ Usage: easyrsa [ OPTIONS.. ] <COMMAND> <TARGET> [ cmd-opts.. ]"
       is required."
 	;;
 	renew)
-		text="
+		help_text="
 * renew <file_name_base>
 
       Renew a certificate specified by <file_name_base>"
 	;;
 	gen-crl)
-		text="
+		help_text="
 * gen-crl
 
       Generate a certificate revocation list [CRL]"
 	;;
 	update-db)
-		text="
+		help_text="
 * update-db
 
       Update the index.txt database
@@ -354,7 +359,7 @@ Usage: easyrsa [ OPTIONS.. ] <COMMAND> <TARGET> [ cmd-opts.. ]"
       issued certificates."
 	;;
 	show-req|show-cert)
-		text="
+		help_text="
 * show-req  <file_name_base> [ cmd-opts ]
 * show-cert <file_name_base> [ cmd-opts ]
 
@@ -363,22 +368,22 @@ Usage: easyrsa [ OPTIONS.. ] <COMMAND> <TARGET> [ cmd-opts.. ]"
       Human-readable output is shown, including any requested cert
       options when showing a request."
 
-		opts="
+		help_opts="
       * full    - show full req/cert info, including pubkey/sig data"
 	;;
 	show-ca)
-		text="
+		help_text="
 * show-ca [ cmd-opts ]
 
       Shows details of the Certificate Authority [CA] certificate
 
       Human-readable output is shown."
 
-		opts="
+		help_opts="
       * full    - show full CA info, including pubkey/sig data"
 	;;
 	show-crl)
-		text="
+		help_text="
 * show-crl
 
       Shows details of the current certificate revocation list (CRL)
@@ -386,18 +391,18 @@ Usage: easyrsa [ OPTIONS.. ] <COMMAND> <TARGET> [ cmd-opts.. ]"
       Human-readable output is shown."
 	;;
 	verify|verify-cert)
-		text="
+		help_text="
 * verify-cert <file_name_base> [ cmd-opts ]
 
       Verify certificate against CA
 
       Returns the current validity of the certificate."
 
-		opts="
+		help_opts="
       * batch   - On failure to verify, return error (1) to caller"
 	;;
 	import-req)
-		text="
+		help_text="
 * import-req <request_file_path> <short_name_base>
 
       Import a certificate request from a file
@@ -411,7 +416,7 @@ Usage: easyrsa [ OPTIONS.. ] <COMMAND> <TARGET> [ cmd-opts.. ]"
         import-req /some/where/bob_request.req bob"
 	;;
 	import-ca)
-		text="
+		help_text="
 * import-ca <DIR/FILE_NAME>
 
       Import a CA certificate from '<DIR/FILE_NAME>'
@@ -431,7 +436,7 @@ Usage: easyrsa [ OPTIONS.. ] <COMMAND> <TARGET> [ cmd-opts.. ]"
         import-ca '/another/pki/ca.crt'"
 	;;
 	import-tls-key)
-		text="
+		help_text="
 * import-tls-key <DIR/FILE_NAME>
 
       Import an OpenVPN TLS key from '<DIR/FILE_NAME>'
@@ -448,13 +453,13 @@ Usage: easyrsa [ OPTIONS.. ] <COMMAND> <TARGET> [ cmd-opts.. ]"
         import-tls-key '/another/pki/private/easyrsa-tls.key'"
 	;;
 	export-p12)
-		text="
+		help_text="
 * export-p12 <file_name_base> [ cmd-opts ]
 
       Export a PKCS#12 file with the keypair,
       specified by <file_name_base>"
 
-		opts="
+		help_opts="
       * nopass  - Do not encrypt the private key (Default: encrypted)
                   (Equivalent to global option '--nopass|--no-pass')
       * noca    - Do not include the ca.crt file in the PKCS12 output
@@ -466,7 +471,7 @@ Usage: easyrsa [ OPTIONS.. ] <COMMAND> <TARGET> [ cmd-opts.. ]"
 	;;
 	friendly)
 		text_only=1
-		text="
+		help_text="
 * export-p12: Internal file label 'friendlyName'
 
       The 'friendlyname' is always set to the file-name-base.
@@ -478,52 +483,52 @@ Usage: easyrsa [ OPTIONS.. ] <COMMAND> <TARGET> [ cmd-opts.. ]"
       * Command option 'nofn' ('friendlyname' will not be set)"
 	;;
 	export-p7)
-		text="
+		help_text="
 * export-p7 <file_name_base> [ cmd-opts ]
 
       Export a PKCS#7 file with the pubkey,
       specified by <file_name_base>"
 
-		opts="
+		help_opts="
       * noca    - Do not include the ca.crt file in the PKCS7 output"
 	;;
 	export-p8)
-		text="
+		help_text="
 * export-p8 <file_name_base> [ cmd-opts ]
 
       Export a PKCS#8 file with the private key,
       specified by <file_name_base>"
 
-		opts="
+		help_opts="
       * nopass  - Do not encrypt the private key (Default: encrypted)
                   (Equivalent to global option '--nopass|--no-pass')"
 	;;
 	export-p1)
-		text="
+		help_text="
 * export-p1 <file_name_base> [ cmd-opts ]
 
       Export a PKCS#1 (RSA format) file with the pubkey,
       specified by <file_name_base>"
 
-		opts="
+		help_opts="
       * nopass  - Do not encrypt the private key (Default: encrypted)
                   (Equivalent to global option '--nopass|--no-pass')"
 	;;
 	set-pass|set-ed-pass|set-rsa-pass|set-ec-pass)
-		text="
+		help_text="
 * set-pass <file_name_base> [ cmd-opts ]
 
       Set a new passphrase for the private key specified by <file_name_base>
 
   DEPRECATED: 'set-rsa-pass' and 'set-ec-pass'"
 
-		opts="
+		help_opts="
       * nopass  - Do not encrypt the private key (Default: encrypted)
                   (Equivalent to global option '--nopass|--no-pass')
       * file    - (Advanced) Treat the file as a raw path, not a short-name"
 	;;
 	write)
-		text="
+		help_text="
 * write <type>
 
       Write <type> data to stdout
@@ -542,7 +547,7 @@ Usage: easyrsa [ OPTIONS.. ] <COMMAND> <TARGET> [ cmd-opts.. ]"
 	;;
 	--san|--subject-alt-name|altname|subjectaltname|san)
 		text_only=1
-		text="
+		help_text="
 * Global Option: --subject-alt-name=SAN_FORMAT_STRING
 
       This global option adds a subjectAltName to the request or issued
@@ -563,7 +568,7 @@ Usage: easyrsa [ OPTIONS.. ] <COMMAND> <TARGET> [ cmd-opts.. ]"
 	;;
 	--copy-ext|copy-ext|copyext)
 		text_only=1
-		text="
+		help_text="
 * Global Option: How to use --copy-ext and --san=<SAN>
 
     These are the only commands that support --copy-ext and/or --san.
@@ -583,7 +588,7 @@ Usage: easyrsa [ OPTIONS.. ] <COMMAND> <TARGET> [ cmd-opts.. ]"
 	;;
 	--days|days)
 		text_only=1
-		text="
+		help_text="
 * Global Option: --days=DAYS
 
       This global option is an alias for one of the following:
@@ -598,8 +603,8 @@ Usage: easyrsa [ OPTIONS.. ] <COMMAND> <TARGET> [ cmd-opts.. ]"
 	;;
 	--new-subj*|new-subj*|newsubj*|subject)
 		text_only=1
-		text="
-* Global Option: --new-subject=<SUBJECT>
+		help_text="
+* Global Option: --new-subj=<SUBJECT>
 
       This global option is used to set the new certificate subject,
       when signing a new certificate
@@ -607,44 +612,44 @@ Usage: easyrsa [ OPTIONS.. ] <COMMAND> <TARGET> [ cmd-opts.. ]"
 * REQUIRES Command option: 'newsubj', for command 'sign-req'
 
       Using command 'sign-req', add command option 'newsubj',
-      to FORCE the --new-subject to be used.
+      to FORCE the --new-subj to be used.
 
       Example:
-      --new-subject='/CN=foo' sign-req client bar newsubj
+        $ easyrsa --new-subj='/CN=foo' sign-req client bar newsubj
 
       See OpenSSL command 'ca', option -subj, for full details."
 	;;
 	serial|check-serial)
 		text_only=1
-		text="
+		help_text="
 * serial|check-serial <SERIAL>
 
       Check certificate <SERIAL> number is unique."
 	;;
 	display-dn)
 		text_only=1
-		text="
+		help_text="
 * display-dn <form> <DIR/FILE_NAME>
 
       Display DN of request or certificate: <form> = req|x509"
 	;;
 	show-eku)
 		text_only=1
-		text="
+		help_text="
 * show-eku <file_name_base>|<DIR/FILE_NAME>
 
       Display Extended Key Usage of certificate."
 	;;
 	rand|random)
 		text_only=1
-		text="
+		help_text="
 * rand <decimal_number>
 
       Generate random hex."
 	;;
 	show-expire|show-revoke|show-renew)
 		text_only=1
-		text="
+		help_text="
 * show-expire <file_name_base> (Optional)
 
       Show a list of certificates which will expire in
@@ -659,7 +664,7 @@ Usage: easyrsa [ OPTIONS.. ] <COMMAND> <TARGET> [ cmd-opts.. ]"
       Show a list of renewed certificates."
 	;;
 	gen-tls*)
-		text="
+		help_text="
 Generate TLS keys for use with OpenVPN:
 
       gen-tls-auth-key    : Generate OpenVPN TLS-AUTH key
@@ -674,30 +679,18 @@ This TLS key will be automatically added to inline files."
 		cleanup ok
 	;;
 	*)
-		err_text="
-  Unknown command: '$1' \
-(try without commands for a list of commands)"
+		text_only=1
+		help_text="
+  Unknown command: '$1' (try without commands for a list of commands)"
 		easyrsa_exit_with_error=1
 	esac
 
-	if [ "$err_text" ]; then
-		print "$easyrsa_help_title"
-		print "${err_text}"
-	else
-		# display the help text
-		print "$easyrsa_help_title"
-		[ "$text" ] && print "$text"
-
-		if [ "$text_only" ]; then
-			: # ok - No opts message required
-		else
-			print "
-    Available command options [ cmd-opts ]:
-${opts:-
-      * No supported command options}"
-		fi
+	# Print help text
+	print "$help_text"
+	if [ ! "$text_only" ]; then
+		print "${NL}    Available command options [ cmd-opts ]:"
+		print "${help_opts:-${NL}      * No supported command options}"
 	fi
-	print
 } # => cmd_help()
 
 # default help
@@ -712,17 +705,15 @@ To get detailed usage and help for commands, use:
   ./easyrsa help <COMMAND>"
 
 	# collect/show dir status:
-	text_only=1
 	work_dir="${EASYRSA:-undefined}"
 	pki_dir="${EASYRSA_PKI:-undefined}"
 
 	# check for vars changing PKI unexpectedly!
+	ivmsg=
 	if [ "$invalid_vars" ]; then
 		ivmsg="
    *WARNING*: \
 Invalid vars setting for EASYRSA and/or EASYRSA_PKI${NL}"
-	else
-		unset -v ivmsg
 	fi
 
 	# Print details
@@ -742,21 +733,16 @@ DIRECTORY STATUS (commands would take effect on these locations)
 
 	# CA Status
 	if verify_ca_init test; then
-		if [ -z "$EASYRSA_SILENT" ]; then
-			# Show SSL output directly, with easyrsa header
-			printf '%s' "   CA status: OK${NL}${NL}    "
-			"$EASYRSA_OPENSSL" x509 -in "$EASYRSA_PKI/ca.crt" \
-				-noout -subject -nameopt utf8,multiline
-			print "" # for a clean line
-		fi
-	else
-		if [ -f "$EASYRSA_PKI"/peer-fp.mode ]; then
+		# Show SSL output directly, with easyrsa header
+		printf '%s' "   CA status: OK${NL}${NL}    "
+		"$EASYRSA_OPENSSL" x509 -in "$EASYRSA_PKI/ca.crt" \
+			-noout -subject -nameopt utf8,multiline
+	elif [ -f "$EASYRSA_PKI"/peer-fp.mode ]; then
 			print "\
    CA status: No CA, Peer-Fingerprint only PKI enabled${NL}"
-		else
+	else
 			print "\
    CA status: CA has not been built${NL}"
-		fi
 	fi
 } # => default_overview()
 
@@ -5826,7 +5812,6 @@ init_vars() {
 		ssl_batch \
 		secured_session \
 		write_recursion \
-		text \
 		prohibit_no_pass \
 		quiet_vars \
 		invalid_vars \
