@@ -2248,11 +2248,9 @@ $EASYRSA_EXTRA_EXTS"
 			> "$adjusted_ssl_cnf_tmp" || \
 				die "Writing SSL config to temp file failed"
 
-		[ "${EASYRSA_SAN_CRIT}" ] && \
-			verbose "gen-req: SAN critical OK"
-
 		# Use this SSL config for the rest of this function
 		export EASYRSA_SSL_CONF="$adjusted_ssl_cnf_tmp"
+		verbose "gen-req: EASYRSA_EXTRA_EXTS inserted OK"
 	fi
 
 	# Name temp files
