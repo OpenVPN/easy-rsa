@@ -2,6 +2,8 @@ Easy-RSA 3 ChangeLog
 
 3.2.8 (TBD)
 
+   * Minor corrections and improvements to help
+     (8f8bb88) (#1495)
    * Add EASYRSA_TEXT_ON|EASYRSA_TEXT_OFF to vars.example & built-in
      (99f5ef0) (#1494)
    * Remove command option 'text' from gen-req
