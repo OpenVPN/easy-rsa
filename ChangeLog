@@ -2,6 +2,8 @@ Easy-RSA 3 ChangeLog
 
 3.2.8 (TBD)
 
+   * gen-req: Remove false verbose 'SAN critical' message
+     (167dda7) (#1497)
    * Minor corrections and improvements to help
      (8f8bb88) (#1495)
    * Add EASYRSA_TEXT_ON|EASYRSA_TEXT_OFF to vars.example & built-in
