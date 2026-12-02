@@ -2,6 +2,7 @@ Easy-RSA 3 ChangeLog
 
 3.2.8 (TBD)
 
+   * easyrsa: Update Copyright for 2026 (a34b885)
    * gen-req: Remove false verbose 'SAN critical' message
      (167dda7) (#1497)
    * Minor corrections and improvements to help
