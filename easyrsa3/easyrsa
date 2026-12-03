@@ -691,6 +691,7 @@ This TLS key will be automatically added to inline files."
 		print "${NL}    Available command options [ cmd-opts ]:"
 		print "${help_opts:-${NL}      * No supported command options}"
 	fi
+	print
 } # => cmd_help()
 
 # default help
@@ -4184,7 +4185,7 @@ If the key is encrypted then you must supply the current password.
 ${cipher:+You will then enter a new password for this key.$NL}"
 
 	# Set password
-	out_key_tmp=""
+	out_key_tmp=
 	easyrsa_mktemp out_key_tmp
 
 	easyrsa_openssl pkey -in "$file" -out "$out_key_tmp" \
@@ -4193,15 +4194,20 @@ ${cipher:+You will then enter a new password for this key.$NL}"
 		${EASYRSA_PASSOUT:+ -passout "$EASYRSA_PASSOUT"} || \
 			die "Failed to change the private key passphrase."
 
+	# temp-file for old key-file
+	old_key_tmp=
+	easyrsa_mktemp old_key_tmp
+
 	# Move old key-file out of the way
-	mv "$file" "${file}.tmp" || \
+	# forced -f for Windows
+	mv -f "$file" "$old_key_tmp" || \
 		die "Failed to move the old-key file."
 
 	# Move new key-file into place
 	if mv "$out_key_tmp" "$file"; then
-		rm -f "${file}.tmp"
+		: # ok
 	else
-		mv -f "${file}.tmp" "$file"
+		mv "$old_key_tmp" "$file"
 		die "Failed to update the private key file."
 	fi
 
