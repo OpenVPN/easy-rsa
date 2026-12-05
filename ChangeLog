@@ -1,14 +1,7 @@
 Easy-RSA 3 ChangeLog
 
-3.2.10 (2026-12-05)
 
-   * (pending release notes)
-
-3.2.9 (2026-12-05)
-
-   * (pending release notes)
-
-3.2.8 (2026-12-05)
+3.2.8 (TBD)
 
    * set-pass: Replace ad-hoc temp-file with easyrsa temp-file
      (a157240) (#1499)
