@@ -46,8 +46,10 @@ MODE="build"           # build | draft | publish | verify | refresh-openssl
 DRY_RUN=false
 FORCE=false
 OPENSSL_ZIP=""          # path for --refresh-openssl
+USE_LOCAL=false         # --use-local to build from working tree instead of fresh clone
+CLONE_DIR=""            # set at runtime: temp dir for fresh clone (cleaned up on exit)
 ENABLE_LOG=true         # write a build log (--no-log to disable)
-BUILD_LOG=""            # set at runtime: build/build-<ver>-<timestamp>.log
+BUILD_LOG=""            # set at runtime: build/build-<ver>.log
 ORIG_ARGS=""            # original CLI arguments, saved for log header
 
 # ── Color / formatting ──────────────────────────────────────────────────────
@@ -78,16 +80,24 @@ section() { printf '\n%s══ %s ══%s\n'  "$BOLD"   "$*"     "$RESET"; _log
 
 log_env() {
     _log "════════════════════════════════════════════════════════"
-    _log "Build Log: $(date)"
+    _log "Build Log: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
     _log "════════════════════════════════════════════════════════"
-    _log "OS:           $(uname -srm)"
-    _log "Host:         $(hostname -s)"
+    # Lines between PRIVATE markers are stripped from the published log
+    _log "#[PRIVATE]"
+    _log "OS:           $(uname -srm 2>/dev/null || echo 'N/A')"
+    _log "Host:         $(hostname 2>/dev/null || echo 'N/A')"
     _log "Bash:         ${BASH_VERSION}"
+    _log "Arguments:    $ORIG_ARGS"
+    _log "#[/PRIVATE]"
     _log "Git branch:   $(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo 'N/A')"
     _log "Git HEAD:     $(git rev-parse --short HEAD 2>/dev/null || echo 'N/A')"
     _log "Version:      ${VERSION}"
     _log "Mode:         ${MODE}"
-    _log "Arguments:    ${ORIG_ARGS}"
+    if [[ "$USE_LOCAL" == true ]]; then
+        _log "Source:       local working tree"
+    else
+        _log "Source:       fresh clone from origin"
+    fi
     _log "════════════════════════════════════════════════════════"
     _log ""
 }
@@ -103,6 +113,10 @@ log_footer() {
         _log "════════════════════════════════════════════════════════"
         exec 3>&-
     fi
+    # Clean up temp clone
+    if [[ -n "$CLONE_DIR" && -d "$CLONE_DIR" ]]; then
+        rm -rf "$CLONE_DIR"
+    fi
 }
 
 init_logging() {
@@ -110,7 +124,7 @@ init_logging() {
         return
     fi
     local ver_slug="${VERSION:-unknown}"
-    BUILD_LOG="build/build-${ver_slug}-$(date +%Y%m%d-%H%M%S).log"
+    BUILD_LOG="build/build-${ver_slug}.log"
     exec 3>"$BUILD_LOG"
     log_env
     info "Build log: ${BUILD_LOG}"
@@ -144,14 +158,17 @@ Build options:
   --no-unix         Skip Unix build
   --no-compress     Skip archive creation (staging only)
   --sign            GPG-sign archives and generate SHA256 checksums
+  --use-local       Build from the local working tree instead of a fresh
+                    clone from origin (default: clone)
   --dist-clean      Full wipe of DIST_ROOT (default: incremental clean that
                     preserves build logs and only removes staging subdirs)
 
 Release options:
-  --draft           Build, sign, and create/update a draft pre-release on
-                    GitHub (automatically enables --sign; requires gpg and gh;
-                    reruns update an existing draft instead of failing)
-  -p, --publish     Publish an existing draft release on GitHub
+  --draft           Build, sign, push, and create/update a draft pre-release on
+                    GitHub. No tag is created; the tag is deferred to publish
+                    time. Reruns update the existing draft. (requires gpg, gh)
+  -p, --publish     Publish an existing draft release on GitHub. The git tag is
+                    created by GitHub at publish time.
   --force           Skip dirty-tree and confirmation checks
 
 Maintenance options:
@@ -300,24 +317,80 @@ check_git_state() {
         die "Not a git repository. Run from the easy-rsa repo root."
     fi
 
-    # Warn about dirty working tree
-    if ! git diff --quiet HEAD 2>/dev/null; then
-        if [[ "$MODE" == "draft" && "$FORCE" != true ]]; then
-            die "Working tree has uncommitted changes. Commit or stash first, or use --force."
-        else
-            warn "Working tree has uncommitted changes"
+    # Only check dirty state when building from local tree;
+    # fresh-clone builds compare trees separately in prepare_source_tree()
+    if [[ "$USE_LOCAL" == true ]]; then
+        if ! git diff --quiet HEAD 2>/dev/null; then
+            if [[ "$MODE" == "draft" && "$FORCE" != true ]]; then
+                die "Working tree has uncommitted changes. Commit or stash first, or use --force."
+            else
+                warn "Working tree has uncommitted changes"
+            fi
+        fi
+
+        local untracked
+        untracked=$(git ls-files --others --exclude-standard -- easyrsa3/ doc/ ChangeLog 2>/dev/null)
+        if [[ -n "$untracked" ]]; then
+            warn "Untracked files in source directories:"
+            while IFS= read -r f; do
+                warn "  $f"
+            done <<< "$untracked"
         fi
     fi
+}
 
-    # Also check for untracked files that might matter
-    local untracked
-    untracked=$(git ls-files --others --exclude-standard -- easyrsa3/ doc/ ChangeLog 2>/dev/null)
-    if [[ -n "$untracked" ]]; then
-        warn "Untracked files in source directories:"
-        while IFS= read -r f; do
-            warn "  $f"
-        done <<< "$untracked"
+# ── Source tree preparation ──────────────────────────────────────────────────
+_compare_trees() {
+    local clean_dir="$1"
+
+    # Diff the tracked source directories that get staged into builds
+    local diff_output
+    diff_output=$(diff -rq \
+        --exclude='.git' \
+        --exclude='build' \
+        --exclude='dist-staging*' \
+        --exclude='.github' \
+        "$REPO_ROOT" "$clean_dir" 2>/dev/null || true)
+
+    if [[ -n "$diff_output" ]]; then
+        warn "Local tree differs from origin"
+        # Full diff goes to build log only
+        _log "[DIFF] Local vs origin:"
+        while IFS= read -r line; do
+            _log "  $line"
+        done <<< "$diff_output"
+    else
+        ok "Local tree matches origin"
     fi
+}
+
+prepare_source_tree() {
+    section "Source Tree"
+
+    if [[ "$USE_LOCAL" == true ]]; then
+        SRC_ROOT="."
+        info "Using local working tree"
+        return
+    fi
+
+    local origin_url
+    origin_url=$(git remote get-url origin 2>/dev/null) \
+        || die "No 'origin' remote configured"
+
+    # Clone a clean copy from origin
+    local tmpdir
+    tmpdir=$(mktemp -d)
+    CLONE_DIR="$tmpdir"
+
+    info "Cloning from origin..."
+    git clone --depth=1 "$origin_url" "$tmpdir" &>/dev/null \
+        || die "git clone failed"
+    ok "Clean source tree ready"
+
+    SRC_ROOT="$tmpdir"
+
+    # Compare local tree against the fresh clone
+    _compare_trees "$tmpdir"
 }
 
 # ── Version detection ────────────────────────────────────────────────────────
@@ -388,10 +461,11 @@ auto_detect_version() {
         if [[ -n "$unreleased" && -z "$BUMP" ]]; then
             VERSION="$unreleased"
             info "Detected from ChangeLog: ${BOLD}${VERSION}${RESET} (no matching tag)"
-        # Strategy 2: HEAD is exactly at the latest tag — use that version
-        elif [[ "$commits_since" == "0" && -z "$BUMP" ]]; then
+        # Strategy 2: Use the latest tag version when HEAD is at the tag or
+        # when building a draft (additional commits are fixes for the same release)
+        elif [[ ( "$commits_since" == "0" || "$MODE" == "draft" ) && -z "$BUMP" ]]; then
             VERSION="$latest_tag"
-            info "HEAD is at tag v${VERSION}"
+            info "Using tag version: ${BOLD}v${VERSION}${RESET} (${commits_since} commits since tag)"
         # Strategy 3: Bump from latest tag
         else
             local level="${BUMP:-patch}"
@@ -414,10 +488,24 @@ dist_clean() {
             rm -rf "$DIST_ROOT" || die "dist_clean failed to rm"
             ok "Removed ${DIST_ROOT}"
         else
-            # Incremental: clean staging subdirs for a fresh rebuild;
-            # archives get overwritten, build logs (timestamped) accumulate
+            # Incremental: clean staging subdirs and old artifacts;
+            # build logs (timestamped) accumulate
             rm -rf "$DIST_ROOT/unix" "$DIST_ROOT/win32" "$DIST_ROOT/win64"
             ok "Cleaned staging directories in ${DIST_ROOT}"
+
+            # Remove old archives, signatures, and checksums
+            local old_artifacts=()
+            local f
+            for f in "$DIST_ROOT"/*.tgz "$DIST_ROOT"/*.zip "$DIST_ROOT"/*.log "$DIST_ROOT"/*.sig "$DIST_ROOT"/*.sha256; do
+                [[ -e "$f" ]] && old_artifacts+=("$f")
+            done
+            if (( ${#old_artifacts[@]} > 0 )); then
+                for f in "${old_artifacts[@]}"; do
+                    rm -f "$f"
+                    info "Removed $(basename "$f")"
+                done
+                ok "Cleaned ${#old_artifacts[@]} old artifact(s)"
+            fi
         fi
     fi
 
@@ -710,6 +798,104 @@ get_release_notes() {
               for (i=1; i<=last; i++) print lines[i] }'
 }
 
+# ── Get the tag immediately before the given one (for release-note ranges) ──
+get_previous_tag() {
+    local current_tag="$1"
+    # List version tags sorted descending; return the first one after current_tag
+    local found=false
+    local tag
+    while IFS= read -r tag; do
+        if $found; then
+            echo "$tag"
+            return
+        fi
+        [[ "$tag" == "$current_tag" ]] && found=true
+    done < <(git tag --sort=-version:refname --list 'v[0-9]*')
+    # Tag not in list (doesn't exist yet) — latest existing tag is the previous
+    if ! $found; then
+        git tag --sort=-version:refname --list 'v[0-9]*' | head -n 1
+    fi
+}
+
+# ── Build combined release notes (ChangeLog + GitHub auto-generated) ────────
+build_release_notes() {
+    local tag="$1"
+    local prev_tag
+    prev_tag=$(get_previous_tag "$tag")
+
+    # ChangeLog section
+    local cl_notes
+    cl_notes=$(get_release_notes "$VERSION")
+
+    # GitHub auto-generated notes (commit list, new contributors, etc.)
+    local api_args=(-f "tag_name=$tag")
+    # If the tag doesn't exist on the remote yet, tell the API what commit to target
+    if ! git ls-remote --tags origin "$tag" 2>/dev/null | grep -q .; then
+        api_args+=(-f "target_commitish=$(git rev-parse HEAD)")
+    fi
+    [[ -n "$prev_tag" ]] && api_args+=(-f "previous_tag_name=$prev_tag")
+
+    local gh_notes=""
+    gh_notes=$(gh api repos/{owner}/{repo}/releases/generate-notes \
+        "${api_args[@]}" --jq .body 2>/dev/null || true)
+
+    # Combine: ChangeLog first, then GitHub auto-generated
+    local combined=""
+    if [[ -n "$cl_notes" ]]; then
+        combined+="## ChangeLog"$'\n\n'"${cl_notes}"
+    fi
+    if [[ -n "$gh_notes" ]]; then
+        [[ -n "$combined" ]] && combined+=$'\n'
+        combined+="${gh_notes}"
+    fi
+
+    echo "$combined"
+}
+
+# ── Collect release assets ────────────────────────────────────────────────────
+# Populates the global RELEASE_ASSETS array with files to upload:
+# archives (.tgz, .zip), build log (.log), and GPG signatures (.sig) for each.
+collect_release_assets() {
+    RELEASE_ASSETS=()
+    local f
+
+    # Archives
+    for f in "$DIST_ROOT"/*.tgz "$DIST_ROOT"/*.zip; do
+        [[ -e "$f" ]] && RELEASE_ASSETS+=("$f")
+    done
+
+    # Only the latest build log (by modification time), plus its .sig
+    local latest_log
+    latest_log=$(ls -t "$DIST_ROOT"/*.log 2>/dev/null | head -n 1)
+    if [[ -n "$latest_log" ]]; then
+        RELEASE_ASSETS+=("$latest_log")
+        [[ -e "${latest_log}.sig" ]] && RELEASE_ASSETS+=("${latest_log}.sig")
+    fi
+
+    # Signatures for archives (.tgz.sig, .zip.sig)
+    for f in "$DIST_ROOT"/*.tgz.sig "$DIST_ROOT"/*.zip.sig; do
+        [[ -e "$f" ]] && RELEASE_ASSETS+=("$f")
+    done
+}
+
+# ── Delete all assets from a GitHub release ──────────────────────────────────
+# Ensures stale artifacts from prior runs don't linger after re-upload.
+delete_release_assets() {
+    local tag="$1"
+    local names
+    names=$(gh release view "$tag" --json assets -q '.assets[].name' 2>/dev/null) || return 0
+    if [[ -z "$names" ]]; then
+        return 0
+    fi
+    info "Removing old assets from ${tag}..."
+    local name
+    while IFS= read -r name; do
+        gh release delete-asset "$tag" "$name" --yes 2>/dev/null \
+            && _log "Deleted asset: $name"
+    done <<< "$names"
+    ok "Old assets removed"
+}
+
 # ── GitHub draft release ─────────────────────────────────────────────────────
 create_draft_release() {
     section "GitHub Draft Release"
@@ -727,41 +913,29 @@ create_draft_release() {
         ok "Committed ChangeLog"
     fi
 
-    # Create annotated tag
-    if git rev-parse "$tag" &>/dev/null; then
-        warn "Tag ${tag} already exists — skipping tag creation"
-    else
-        info "Creating annotated tag ${BOLD}${tag}${RESET}..."
-        git tag -a "$tag" -m "Release ${VERSION}" \
-            || die "git tag failed"
-        ok "Created tag ${tag}"
-    fi
-
-    # Push
+    # Push commits (no tag — tag is created by GitHub at publish time)
     info "Pushing to origin..."
-    git push origin HEAD --follow-tags \
+    git push origin HEAD \
         || die "git push failed"
     ok "Pushed to origin"
 
-    # Collect all release assets: archives, signatures, checksums
-    local assets=()
-    local f
-    for f in "$DIST_ROOT"/*.tgz "$DIST_ROOT"/*.zip "$DIST_ROOT"/*.sig "$DIST_ROOT"/*.sha256; do
-        [[ -e "$f" ]] && assets+=("$f")
-    done
+    # Collect release assets (archives, log, signatures)
+    collect_release_assets
 
-    if (( ${#assets[@]} == 0 )); then
+    if (( ${#RELEASE_ASSETS[@]} == 0 )); then
         warn "No dist artifacts found to attach"
     else
         info "Release assets to upload:"
-        for f in "${assets[@]}"; do
+        local f
+        for f in "${RELEASE_ASSETS[@]}"; do
             printf '       %s\n' "$(basename "$f")"
         done
     fi
 
-    # Build release notes from ChangeLog
+    # Build combined release notes (ChangeLog + GitHub auto-generated)
+    info "Generating release notes..."
     local notes
-    notes=$(get_release_notes "$VERSION")
+    notes=$(build_release_notes "$tag")
 
     # Check if a release already exists for this tag
     local existing_release=""
@@ -779,33 +953,37 @@ create_draft_release() {
             info "Existing draft release found for ${tag} — updating"
         fi
 
-        # Update title and notes on the existing release
+        # Update title, notes, and target commit on the existing release
         gh release edit "$tag" \
-            --title "EasyRSA ${VERSION}" \
+            --title "${VERSION}" \
             --notes "$notes" \
+            --target "$(git rev-parse HEAD)" \
             || die "gh release edit failed"
-        ok "Updated release metadata for ${tag}"
+        ok "Updated release notes and metadata for ${tag}"
 
-        # Upload assets with --clobber to replace existing ones
-        if (( ${#assets[@]} > 0 )); then
-            gh release upload "$tag" --clobber "${assets[@]}" \
+        # Remove old assets then upload fresh set
+        delete_release_assets "$tag"
+        if (( ${#RELEASE_ASSETS[@]} > 0 )); then
+            gh release upload "$tag" "${RELEASE_ASSETS[@]}" \
                 || die "gh release upload failed"
-            ok "Uploaded ${#assets[@]} assets to ${tag}"
+            ok "Uploaded ${#RELEASE_ASSETS[@]} assets to ${tag}"
         fi
     else
         info "Creating draft pre-release on GitHub..."
 
         # Build the gh command arguments
+        # --target tells GitHub where to create the tag at publish time
         local gh_args=(
             gh release create "$tag"
             --draft
             --prerelease
-            --title "EasyRSA ${VERSION}"
+            --target "$(git rev-parse HEAD)"
+            --title "${VERSION}"
             --notes "$notes"
         )
 
         # Append each asset
-        for f in "${assets[@]}"; do
+        for f in "${RELEASE_ASSETS[@]}"; do
             gh_args+=("$f")
         done
 
@@ -841,6 +1019,18 @@ publish_release() {
         confirm "Proceed anyway?" ""
     fi
 
+    # Regenerate release notes (picks up latest ChangeLog + commits)
+    info "Regenerating release notes..."
+    local notes
+    notes=$(build_release_notes "$tag")
+
+    gh release edit "$tag" \
+        --title "${VERSION}" \
+        --notes "$notes" \
+        --target "$(git rev-parse HEAD)" \
+        || die "gh release edit failed"
+    ok "Updated release notes and target"
+
     # Show what's attached before publishing
     info "Release assets:"
     gh release view "$tag" --json assets -q '.assets[].name' 2>/dev/null | while IFS= read -r name; do
@@ -854,6 +1044,12 @@ publish_release() {
         || die "gh release edit failed"
 
     ok "Release ${tag} is now published"
+
+    # Fetch the tag that GitHub just created
+    info "Fetching new tag from origin..."
+    git fetch origin tag "$tag" 2>/dev/null \
+        || warn "Could not fetch tag ${tag} — run: git fetch --tags origin"
+
     local url
     url=$(gh release view "$tag" --json url -q .url 2>/dev/null || echo "")
     if [[ -n "$url" ]]; then
@@ -1048,7 +1244,7 @@ refresh_openssl() {
             else
                 size=$(stat -f%z "$exe")
             fi
-            info "$arch/openssl.exe  ($(awk "BEGIN {printf \"%.1fM\", $size/1048576}"))"
+            info "$arch/openssl.exe  ($(awk -v s="$size" 'BEGIN { printf "%.1fM", s/1048576 }'))"
         else
             warn "$arch/openssl.exe  NOT FOUND"
         fi
@@ -1088,7 +1284,7 @@ build_summary() {
     # List all produced files with sizes
     printf '\n  %s\n' "Artifacts:"
     local f
-    for f in "$DIST_ROOT"/*.tgz "$DIST_ROOT"/*.zip "$DIST_ROOT"/*.sig "$DIST_ROOT"/*.sha256; do
+    for f in "$DIST_ROOT"/*.tgz "$DIST_ROOT"/*.zip "$DIST_ROOT"/*.log "$DIST_ROOT"/*.sig "$DIST_ROOT"/*.sha256; do
         [[ -e "$f" ]] || continue
         local size
         if stat --version &>/dev/null; then
@@ -1097,13 +1293,15 @@ build_summary() {
             size=$(stat -f%z "$f")  # BSD/macOS
         fi
         # Human-readable size
+        local human
         if (( size > 1048576 )); then
-            printf '    %-40s %s\n' "$(basename "$f")" "$(awk "BEGIN {printf \"%.1fM\", $size/1048576}")"
+            human=$(awk -v s="$size" 'BEGIN { printf "%.1fM", s/1048576 }')
         elif (( size > 1024 )); then
-            printf '    %-40s %s\n' "$(basename "$f")" "$(awk "BEGIN {printf \"%.1fK\", $size/1024}")"
+            human=$(awk -v s="$size" 'BEGIN { printf "%.1fK", s/1024 }')
         else
-            printf '    %-40s %s\n' "$(basename "$f")" "${size}B"
+            human="${size}B"
         fi
+        printf '    %-40s %s\n' "$(basename "$f")" "$human"
     done
 
     printf '  %-20s %s\n' "Total time:" "$(elapsed "$SCRIPT_START")"
@@ -1113,14 +1311,20 @@ build_summary() {
 run_build() {
     if [[ "$DRY_RUN" == true ]]; then
         section "Dry Run — would perform these steps"
+        if [[ "$USE_LOCAL" == true ]]; then
+            info "Source: local working tree"
+        else
+            info "Source: fresh clone from origin"
+        fi
         info "Dist root: ${DIST_ROOT}"
         [[ "$SKIP_UNIX" == false ]] && info "Stage Unix distribution"
         [[ "$SKIP_WIN"  == false ]] && info "Stage Windows distributions (win32, win64)"
         [[ "$SKIP_TAR"  == false ]] && info "Create Unix tarball"
         [[ "$SKIP_ZIP"  == false ]] && info "Create Windows zip files"
         [[ "$SKIP_SIGN" == false ]] && info "GPG-sign all archives and generate SHA256 checksums"
-        [[ "$MODE" == "draft" ]]    && info "Update ChangeLog, commit, tag, push, create draft GitHub release"
-        [[ "$MODE" == "draft" ]]    && info "Upload archives + .sig + .sha256 as release assets"
+        [[ "$MODE" == "draft" ]]    && info "Update ChangeLog, commit, push, create/update draft GitHub release (no tag)"
+        [[ "$MODE" == "draft" ]]    && info "Upload archives + build log + .sig as release assets"
+        [[ "$MODE" == "build" ]]    && info "If a draft release exists for v${VERSION}, offer to publish it"
         printf '\n%sDry run complete — no changes made.%s\n' "$DIM" "$RESET"
         return
     fi
@@ -1148,17 +1352,72 @@ run_build() {
         generate_checksums "$DIST_ROOT"
     fi
 
+    # Copy a redacted build log into DIST_ROOT for release (strips private system info)
+    if [[ -n "$BUILD_LOG" && -f "$BUILD_LOG" ]]; then
+        sed -e '/#\[PRIVATE\]/,/#\[\/PRIVATE\]/d' \
+            -e '/\[DIFF\]/d' \
+            "$BUILD_LOG" > "$DIST_ROOT/$(basename "$BUILD_LOG")"
+        info "Build log (redacted) copied to ${DIST_ROOT}/$(basename "$BUILD_LOG")"
+        if [[ "$SKIP_SIGN" == false ]]; then
+            sign_verify "$DIST_ROOT/$(basename "$BUILD_LOG")"
+        fi
+    fi
+
     if [[ "$MODE" == "draft" ]]; then
         create_draft_release
     fi
 
-    build_summary
+    # Plain build: if a draft release exists, offer to publish with fresh artifacts
+    if [[ "$MODE" == "build" ]] && command -v gh &>/dev/null; then
+        local tag="v${VERSION}"
+        local is_draft=""
+        is_draft=$(gh release view "$tag" --json isDraft -q .isDraft 2>/dev/null || true)
+        if [[ "$is_draft" == "true" ]]; then
+            section "Existing Draft Release"
+            info "Draft release found for ${tag}"
+            confirm "Update assets and publish ${tag}?" ""
 
-    # Copy build log alongside artifacts
-    if [[ -n "$BUILD_LOG" && -f "$BUILD_LOG" ]]; then
-        cp "$BUILD_LOG" "$DIST_ROOT/"
-        info "Build log copied to ${DIST_ROOT}/$(basename "$BUILD_LOG")"
+            # Regenerate release notes
+            info "Generating release notes..."
+            local notes
+            notes=$(build_release_notes "$tag")
+
+            # Update notes and retarget to current HEAD
+            gh release edit "$tag" \
+                --title "${VERSION}" \
+                --notes "$notes" \
+                --target "$(git rev-parse HEAD)" \
+                || die "gh release edit failed"
+            ok "Updated release notes and target"
+
+            # Remove old assets then upload fresh set
+            collect_release_assets
+            delete_release_assets "$tag"
+            if (( ${#RELEASE_ASSETS[@]} > 0 )); then
+                gh release upload "$tag" "${RELEASE_ASSETS[@]}" \
+                    || die "gh release upload failed"
+                ok "Uploaded ${#RELEASE_ASSETS[@]} assets"
+            fi
+
+            # Publish
+            info "Publishing release ${BOLD}${tag}${RESET}..."
+            gh release edit "$tag" --draft=false --prerelease=false \
+                || die "gh release edit failed"
+            ok "Release ${tag} is now published"
+
+            # Fetch the tag GitHub just created
+            git fetch origin tag "$tag" 2>/dev/null \
+                || warn "Could not fetch tag ${tag} — run: git fetch --tags origin"
+
+            local url
+            url=$(gh release view "$tag" --json url -q .url 2>/dev/null || echo "")
+            if [[ -n "$url" ]]; then
+                info "URL: ${BOLD}${url}${RESET}"
+            fi
+        fi
     fi
+
+    build_summary
 }
 
 # ── Main ─────────────────────────────────────────────────────────────────────
@@ -1182,6 +1441,7 @@ main() {
             ;;
         build|draft)
             check_git_state
+            prepare_source_tree
             auto_detect_version
             init_logging
             run_build
@@ -1267,6 +1527,9 @@ while [[ $# -gt 0 ]]; do
             ;;
         --force)
             FORCE=true
+            ;;
+        --use-local)
+            USE_LOCAL=true
             ;;
         --log)
             ENABLE_LOG=true

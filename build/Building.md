@@ -54,28 +54,34 @@ Override with `--bump=major|minor|patch` to control the increment level.
 
 **Default build** (`./build/build-dist-v2.sh`):
 Stages files, creates archives (.tgz for Unix, .zip for Windows).
-Optionally signs with `--sign`.
+Optionally signs with `--sign`. If a GitHub draft release exists for the
+detected version, the script offers to update its assets and publish it —
+this is the normal path to turn a draft into a tagged release.
 
 **Draft release** (`--draft`):
 Performs a full build with GPG signing (auto-enabled), then:
 
  * Updates the ChangeLog date for the release version
  * Commits the ChangeLog update
- * Creates an annotated git tag (`vM.m.p`)
- * Pushes to origin
+ * Pushes commits to origin (no tag is created yet)
  * Creates a draft pre-release on GitHub with all artifacts attached:
    - `.tgz` and `.zip` archives
    - `.sig` GPG detached signatures
    - `.sha256` checksum file
 
-Reruns are safe: if a draft release already exists for the tag, `--draft`
-updates its title and notes and replaces the attached assets instead of
-failing. If the existing release has been published (is no longer a draft),
-the script warns and asks for confirmation before overwriting.
+The git tag is **not** created during `--draft`. GitHub records the target
+commit and will create the tag only when the release is published. This
+allows iterating on a draft (pushing bug-fix commits, re-running `--draft`)
+without baking in a tag prematurely.
+
+Reruns are safe: if a draft already exists, `--draft` updates its title,
+notes, target commit, and replaces the attached assets. If the existing
+release has been published, the script warns and asks for confirmation.
 
 **Publish** (`-p` or `--publish`):
-Finds an existing draft release on GitHub and marks it as published.
-Shows the attached assets and asks for confirmation before publishing.
+Finds an existing draft release on GitHub, regenerates release notes,
+updates the target to the current HEAD, and publishes it. The git tag is
+created by GitHub at publish time and fetched locally afterward.
 
 **Verify** (`--verify`):
 Checks existing artifacts in the dist-staging directory:
@@ -106,12 +112,15 @@ Build options:
   --no-unix         Skip Unix build
   --no-compress     Skip archive creation (staging only)
   --sign            GPG-sign archives and generate SHA256 checksums
+  --use-local       Build from the local working tree instead of a fresh
+                    clone from origin (default: clone)
   --dist-clean      Full wipe of DIST_ROOT (default: incremental clean that
                     preserves build logs and only removes staging subdirs)
 
 Release options:
-  --draft           Build, sign, and create/update a draft pre-release on GitHub
-  -p, --publish     Publish an existing draft release on GitHub
+  --draft           Build, sign, push, and create/update a draft pre-release on
+                    GitHub. No tag created; tag deferred to publish time.
+  -p, --publish     Publish an existing draft release. Tag created at publish.
   --force           Skip dirty-tree and confirmation checks
 
 Maintenance options:

@@ -1,7 +1,7 @@
 Easy-RSA 3 ChangeLog
 
 
-3.2.8 (2026-12-05)
+3.2.8 (TBD)
 
    * set-pass: Replace ad-hoc temp-file with easyrsa temp-file
      (a157240) (#1499)
@@ -37,6 +37,7 @@ Easy-RSA 3 ChangeLog
      (9724683) (#1469)
    * inline_file(): Workaround Win/printf.exe limit by using cat
      (afc796a) (#1467)
+   * Update OpenSSL for Windows to 3.6.5
 
 3.2.7 (2026-09-19)
 
