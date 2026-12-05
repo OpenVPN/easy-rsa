@@ -46,6 +46,9 @@ MODE="build"           # build | draft | publish | verify | refresh-openssl
 DRY_RUN=false
 FORCE=false
 OPENSSL_ZIP=""          # path for --refresh-openssl
+ENABLE_LOG=true         # write a build log (--no-log to disable)
+BUILD_LOG=""            # set at runtime: build/build-<ver>-<timestamp>.log
+ORIG_ARGS=""            # original CLI arguments, saved for log header
 
 # ── Color / formatting ──────────────────────────────────────────────────────
 if [[ -t 1 ]]; then
@@ -60,11 +63,58 @@ else
     BOLD="" DIM="" RED="" GREEN="" YELLOW="" CYAN="" RESET=""
 fi
 
-info()    { printf '%s[INFO]%s  %s\n'  "$CYAN"   "$RESET" "$*"; }
-ok()      { printf '%s[ OK ]%s  %s\n'  "$GREEN"  "$RESET" "$*"; }
-warn()    { printf '%s[WARN]%s  %s\n'  "$YELLOW" "$RESET" "$*" >&2; }
-err()     { printf '%s[ ERR]%s  %s\n'  "$RED"    "$RESET" "$*" >&2; }
-section() { printf '\n%s══ %s ══%s\n'  "$BOLD"   "$*"     "$RESET"; }
+_log() {
+    # Write to build log (fd 3) if logging is active, stripping ANSI codes
+    if [[ -n "$BUILD_LOG" ]]; then
+        printf '%s\n' "$*" | sed $'s/\033\\[[0-9;]*m//g' >&3
+    fi
+}
+
+info()    { printf '%s[INFO]%s  %s\n'  "$CYAN"   "$RESET" "$*"; _log "[INFO]  $*"; }
+ok()      { printf '%s[ OK ]%s  %s\n'  "$GREEN"  "$RESET" "$*"; _log "[ OK ]  $*"; }
+warn()    { printf '%s[WARN]%s  %s\n'  "$YELLOW" "$RESET" "$*" >&2; _log "[WARN]  $*"; }
+err()     { printf '%s[ ERR]%s  %s\n'  "$RED"    "$RESET" "$*" >&2; _log "[ ERR]  $*"; }
+section() { printf '\n%s══ %s ══%s\n'  "$BOLD"   "$*"     "$RESET"; _log ""; _log "══ $* ══"; }
+
+log_env() {
+    _log "════════════════════════════════════════════════════════"
+    _log "Build Log: $(date)"
+    _log "════════════════════════════════════════════════════════"
+    _log "OS:           $(uname -srm)"
+    _log "Host:         $(hostname -s)"
+    _log "Bash:         ${BASH_VERSION}"
+    _log "Git branch:   $(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo 'N/A')"
+    _log "Git HEAD:     $(git rev-parse --short HEAD 2>/dev/null || echo 'N/A')"
+    _log "Version:      ${VERSION}"
+    _log "Mode:         ${MODE}"
+    _log "Arguments:    ${ORIG_ARGS}"
+    _log "════════════════════════════════════════════════════════"
+    _log ""
+}
+
+log_footer() {
+    local exit_code=$?
+    if [[ -n "$BUILD_LOG" ]]; then
+        _log ""
+        _log "════════════════════════════════════════════════════════"
+        _log "Exit status:  ${exit_code}"
+        _log "Elapsed:      $(elapsed "$SCRIPT_START")"
+        _log "Log file:     ${BUILD_LOG}"
+        _log "════════════════════════════════════════════════════════"
+        exec 3>&-
+    fi
+}
+
+init_logging() {
+    if [[ "$ENABLE_LOG" != true ]]; then
+        return
+    fi
+    local ver_slug="${VERSION:-unknown}"
+    BUILD_LOG="build/build-${ver_slug}-$(date +%Y%m%d-%H%M%S).log"
+    exec 3>"$BUILD_LOG"
+    log_env
+    info "Build log: ${BUILD_LOG}"
+}
 
 die() {
     err "$1"
@@ -110,6 +160,7 @@ Maintenance options:
 
 Other:
   --dry-run         Show what would happen without doing it
+  --no-log          Disable build logging (enabled by default)
   -h, --help        Show this help
 EOF
     exit 0
@@ -191,7 +242,7 @@ check_prereqs() {
         if ! command -v python3 &>/dev/null; then
             warn "python3 not found — Windows HTML doc conversion will be skipped"
             warn "$(install_hint python3)"
-        elif ! python3 -c "import markdown" &>/dev/null 2>&1; then
+        elif ! python3 -c "import markdown" &>/dev/null; then
             warn "python3 markdown module not found — install with: pip3 install markdown"
         fi
         if ! command -v unix2dos &>/dev/null; then
@@ -208,7 +259,7 @@ check_prereqs() {
             missing+=("gh")
         else
             # Verify gh is authenticated
-            if ! gh auth status &>/dev/null 2>&1; then
+            if ! gh auth status &>/dev/null; then
                 err "GitHub CLI is not authenticated. Run: gh auth login"
                 missing+=("gh-auth")
             fi
@@ -233,10 +284,10 @@ check_prereqs() {
         info "git  $(git --version | awk '{print $3}')"
     fi
     if [[ "$SKIP_SIGN" == false ]] && command -v gpg &>/dev/null; then
-        info "gpg  $(gpg --version | head -1)"
+        info "gpg  $(gpg --version | head -n 1)"
     fi
     if [[ "$MODE" == "draft" || "$MODE" == "publish" ]] && command -v gh &>/dev/null; then
-        info "gh   $(gh --version | head -1 | awk '{print $3}')"
+        info "gh   $(gh --version | head -n 1 | awk '{print $3}')"
     fi
 }
 
@@ -279,7 +330,7 @@ parse_version() {
 # Get the latest release tag (strips leading 'v')
 get_latest_tag_version() {
     local tag
-    tag=$(git tag --sort=-version:refname --list 'v[0-9]*' | head -1)
+    tag=$(git tag --sort=-version:refname --list 'v[0-9]*' | head -n 1)
     if [[ -z "$tag" ]]; then
         echo ""
         return
@@ -293,7 +344,7 @@ get_changelog_unreleased() {
     while IFS= read -r line; do
         if [[ "$line" =~ ^([0-9]+\.[0-9]+\.[0-9]+) ]]; then
             local cl_ver="${BASH_REMATCH[1]}"
-            if ! git rev-parse "v${cl_ver}" &>/dev/null 2>&1; then
+            if ! git rev-parse "v${cl_ver}" &>/dev/null; then
                 echo "$cl_ver"
                 return
             fi
@@ -388,7 +439,7 @@ stage_unix() {
     head_hash=$(git rev-parse HEAD)
     # FreeBSD does not accept -i without argument in a way also acceptable by GNU sed
     sed -i.tmp -e "s/~VER~/$VERSION/" \
-               -e "s/~DATE~/$(date)/" \
+               -e "s|~DATE~|$(date)|" \
                -e "s/~HOST~/$(hostname -s)/" \
                -e "s/~GITHEAD~/$head_hash/" \
                "$DIST_ROOT/unix/$pv/easyrsa" || die "Cannot update easyrsa version data"
@@ -421,7 +472,7 @@ stage_win() {
             local tmp_md
             tmp_md=$(mktemp)
             sed -e "s/~~~/$VERSION/" "$SRC_ROOT/$f" > "$tmp_md"
-            if command -v python3 &>/dev/null && python3 -c "import markdown" &>/dev/null 2>&1; then
+            if command -v python3 &>/dev/null && python3 -c "import markdown" &>/dev/null; then
                 python3 -m markdown "$tmp_md" \
                     > "$DIST_ROOT/$win/$pv/${f%.md}.html" \
                     || die "Failed to convert $f to HTML"
@@ -464,7 +515,7 @@ stage_win() {
 
         # Stamp version
         sed -i.tmp -e "s/~VER~/$VERSION/" \
-                   -e "s/~DATE~/$(date)/" \
+                   -e "s|~DATE~|$(date)|" \
                    -e "s/~HOST~/$(hostname -s)/" \
                    -e "s/~GITHEAD~/$head_hash/" \
                    "$DIST_ROOT/$win/$pv/easyrsa" || die "Cannot update easyrsa version data"
@@ -584,17 +635,23 @@ update_changelog_date() {
     if ! changelog_has_version; then
         # Insert a new version header after the title line
         info "Adding new entry for ${VERSION} to ChangeLog"
-        sed -i.tmp -e "/^Easy-RSA 3 ChangeLog/a\\
-\\
-${VERSION} (${today})\\
-\\
-   * (pending release notes)" ChangeLog
-        rm -f ChangeLog.tmp
+        local tmpfile
+        tmpfile=$(mktemp)
+        local inserted=false
+        while IFS= read -r cl_line || [[ -n "$cl_line" ]]; do
+            printf '%s\n' "$cl_line"
+            if [[ "$inserted" == false && "$cl_line" == "Easy-RSA 3 ChangeLog"* ]]; then
+                printf '\n%s (%s)\n\n   * (pending release notes)\n' \
+                    "$VERSION" "$today"
+                inserted=true
+            fi
+        done < ChangeLog > "$tmpfile"
+        mv "$tmpfile" ChangeLog
         ok "Added ${VERSION} (${today}) header to ChangeLog"
     else
         # Update or add the date on the existing header
         local existing_line
-        existing_line=$(grep -E "^${VERSION//./\\.}" ChangeLog | head -1)
+        existing_line=$(grep -E "^${VERSION//./\\.}" ChangeLog | head -n 1)
 
         if [[ "$existing_line" =~ \(.*\) ]]; then
             # Has a date already — update it
@@ -635,8 +692,12 @@ get_release_notes() {
         fi
     done < ChangeLog
 
-    # Trim leading/trailing blank lines
-    echo "$notes" | sed -e '/./,$!d' -e :a -e '/^\n*$/{$d;N;ba;}'
+    # Trim leading/trailing blank lines (portable across GNU and BSD)
+    echo "$notes" | awk '
+        /[^ \t]/ { found=1 }
+        found { lines[++n]=$0 }
+        END { for (i=n; i>=1; i--) if (lines[i] ~ /[^ \t]/) { last=i; break }
+              for (i=1; i<=last; i++) print lines[i] }'
 }
 
 # ── GitHub draft release ─────────────────────────────────────────────────────
@@ -657,7 +718,7 @@ create_draft_release() {
     fi
 
     # Create annotated tag
-    if git rev-parse "$tag" &>/dev/null 2>&1; then
+    if git rev-parse "$tag" &>/dev/null; then
         warn "Tag ${tag} already exists — skipping tag creation"
     else
         info "Creating annotated tag ${BOLD}${tag}${RESET}..."
@@ -727,7 +788,7 @@ publish_release() {
     local tag="v${VERSION}"
 
     # Verify the release exists
-    if ! gh release view "$tag" &>/dev/null 2>&1; then
+    if ! gh release view "$tag" &>/dev/null; then
         die "No release found for ${tag}. Create one first with --draft."
     fi
 
@@ -884,7 +945,7 @@ refresh_openssl() {
     if [[ -z "$zip_path" ]]; then
         info "Searching for OpenSSL builds in \$HOME..."
         # Look for openssl-*.zip files, sorted newest first
-        zip_path=$(ls -t "$HOME"/openssl-*.zip 2>/dev/null | head -1 || true)
+        zip_path=$(ls -t "$HOME"/openssl-*.zip 2>/dev/null | head -n 1 || true)
         if [[ -z "$zip_path" ]]; then
             err "No openssl-*.zip found in $HOME"
             err "Build OpenSSL with:  ~/ersa-home/build_openssl_v2.sh"
@@ -900,7 +961,7 @@ refresh_openssl() {
 
     # Show zip contents
     info "Archive contents:"
-    unzip -l "$zip_path" | tail -n +4 | head -n -2 | while IFS= read -r line; do
+    unzip -l "$zip_path" | tail -n +4 | sed '$d' | sed '$d' | while IFS= read -r line; do
         printf '       %s\n' "$line"
     done
 
@@ -940,7 +1001,7 @@ refresh_openssl() {
         local exe="distro/windows/$arch/openssl.exe"
         if [[ -f "$exe" ]]; then
             local size
-            if stat --version &>/dev/null 2>&1; then
+            if stat --version &>/dev/null; then
                 size=$(stat -c%s "$exe")
             else
                 size=$(stat -f%z "$exe")
@@ -988,7 +1049,7 @@ build_summary() {
     for f in "$DIST_ROOT"/*.tgz "$DIST_ROOT"/*.zip "$DIST_ROOT"/*.sig "$DIST_ROOT"/*.sha256; do
         [[ -e "$f" ]] || continue
         local size
-        if stat --version &>/dev/null 2>&1; then
+        if stat --version &>/dev/null; then
             size=$(stat -c%s "$f")  # GNU
         else
             size=$(stat -f%z "$f")  # BSD/macOS
@@ -1049,11 +1110,18 @@ run_build() {
     fi
 
     build_summary
+
+    # Copy build log alongside artifacts
+    if [[ -n "$BUILD_LOG" && -f "$BUILD_LOG" ]]; then
+        cp "$BUILD_LOG" "$DIST_ROOT/"
+        info "Build log copied to ${DIST_ROOT}/$(basename "$BUILD_LOG")"
+    fi
 }
 
 # ── Main ─────────────────────────────────────────────────────────────────────
 main() {
     SCRIPT_START=$(date +%s)
+    trap log_footer EXIT
 
     section "Easy-RSA Distribution Builder"
 
@@ -1072,16 +1140,19 @@ main() {
         build|draft)
             check_git_state
             auto_detect_version
+            init_logging
             run_build
             ;;
         publish)
             check_git_state
             auto_detect_version
+            init_logging
             publish_release
             ;;
         verify)
             check_git_state
             auto_detect_version
+            init_logging
             verify_artifacts
             ;;
     esac
@@ -1090,6 +1161,8 @@ main() {
 }
 
 # ── Parse CLI options ────────────────────────────────────────────────────────
+ORIG_ARGS="$*"
+
 while [[ $# -gt 0 ]]; do
     cmd="${1%%=*}"
     val="${1#*=}"
@@ -1151,6 +1224,12 @@ while [[ $# -gt 0 ]]; do
             ;;
         --force)
             FORCE=true
+            ;;
+        --log)
+            ENABLE_LOG=true
+            ;;
+        --no-log)
+            ENABLE_LOG=false
             ;;
         -h|--help|help|-help)
             usage
