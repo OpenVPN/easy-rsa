@@ -1,7 +1,7 @@
 Easy-RSA 3 ChangeLog
 
 
-3.2.8 (TBD)
+3.2.8 (2026-12-05)
 
    * set-pass: Replace ad-hoc temp-file with easyrsa temp-file
      (a157240) (#1499)
