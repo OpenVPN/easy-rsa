@@ -1,0 +1,1165 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC2162
+set -euo pipefail
+
+# Easy-RSA 3 distribution packager (v2)
+#
+# Builds ready-to-use tarball/zip packages for Unix and Windows,
+# with optional GitHub draft release creation and publishing.
+#
+# Usage:
+#   ./build/build-dist-v2.sh                              # auto-detect version, build
+#   ./build/build-dist-v2.sh --version=3.2.7               # explicit version
+#   ./build/build-dist-v2.sh --bump=minor                  # auto-bump minor: 3.2.6 → 3.3.0
+#   ./build/build-dist-v2.sh --draft                       # build, sign, draft GH release
+#   ./build/build-dist-v2.sh --draft --sign                # build, sign, draft GH release
+#   ./build/build-dist-v2.sh -p                            # publish existing draft release
+#   ./build/build-dist-v2.sh --verify                      # verify existing artifacts
+#   ./build/build-dist-v2.sh --refresh-openssl             # update Windows OpenSSL binaries
+#   ./build/build-dist-v2.sh --refresh-openssl=/path/to.zip
+#   ./build/build-dist-v2.sh --dry-run                     # show what would happen
+#
+# Requires: git, sed, tar, zip
+# Optional: gpg (--sign/--draft), python3+markdown (windows html docs),
+#           unix2dos (windows line endings), gh (--draft / --publish)
+
+# ── Resolve repo root ───────────────────────────────────────────────────────
+# The script can be invoked from anywhere; it always operates from the repo root.
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+cd "$REPO_ROOT"
+
+# ── Defaults ─────────────────────────────────────────────────────────────────
+VERSION=""
+PRODUCT="EasyRSA"
+DIST_ROOT="dist-staging"
+SRC_ROOT="."
+BIN_DEST="."
+BUMP=""
+SKIP_WIN=false
+SKIP_UNIX=false
+SKIP_ZIP=false
+SKIP_TAR=false
+SKIP_SIGN=true
+DISTCLEAN=""
+MODE="build"           # build | draft | publish | verify | refresh-openssl
+DRY_RUN=false
+FORCE=false
+OPENSSL_ZIP=""          # path for --refresh-openssl
+
+# ── Color / formatting ──────────────────────────────────────────────────────
+if [[ -t 1 ]]; then
+    BOLD=$'\033[1m'
+    DIM=$'\033[2m'
+    RED=$'\033[31m'
+    GREEN=$'\033[32m'
+    YELLOW=$'\033[33m'
+    CYAN=$'\033[36m'
+    RESET=$'\033[0m'
+else
+    BOLD="" DIM="" RED="" GREEN="" YELLOW="" CYAN="" RESET=""
+fi
+
+info()    { printf '%s[INFO]%s  %s\n'  "$CYAN"   "$RESET" "$*"; }
+ok()      { printf '%s[ OK ]%s  %s\n'  "$GREEN"  "$RESET" "$*"; }
+warn()    { printf '%s[WARN]%s  %s\n'  "$YELLOW" "$RESET" "$*" >&2; }
+err()     { printf '%s[ ERR]%s  %s\n'  "$RED"    "$RESET" "$*" >&2; }
+section() { printf '\n%s══ %s ══%s\n'  "$BOLD"   "$*"     "$RESET"; }
+
+die() {
+    err "$1"
+    exit "${2:-1}"
+}
+
+elapsed() {
+    local secs=$(( $(date +%s) - $1 ))
+    printf '%dm %02ds' $((secs / 60)) $((secs % 60))
+}
+
+# ── Usage ────────────────────────────────────────────────────────────────────
+usage() {
+    cat << 'EOF'
+Easy-RSA distribution builder (v2)
+
+Usage: ./build/build-dist-v2.sh [OPTIONS]
+
+Build options:
+  --version=X       Set version string (default: auto-detect from ChangeLog/tags)
+  --bump=LEVEL      Auto-bump version: major, minor, or patch (default: patch)
+  --dist-root=X     Output staging directory (default: dist-staging)
+  --src-root=X      Git source root (default: .)
+  --bin-dest=X      Where to place final archives (default: .)
+  --no-windows      Skip Windows builds
+  --no-unix         Skip Unix build
+  --no-compress     Skip archive creation (staging only)
+  --sign            GPG-sign archives and generate SHA256 checksums
+  --dist-clean      Remove DIST_ROOT without prompting
+
+Release options:
+  --draft           Build, sign, and create a draft pre-release on GitHub
+                    (automatically enables --sign; requires gpg and gh)
+  -p, --publish     Publish an existing draft release on GitHub
+  --force           Skip dirty-tree and confirmation checks
+
+Maintenance options:
+  --verify              Verify GPG signatures and SHA256 checksums on existing
+                        artifacts in DIST_ROOT
+  --refresh-openssl     Update Windows OpenSSL binaries in distro/windows/ from
+                        the latest zip in $HOME (from build_openssl_v2.sh)
+  --refresh-openssl=X   Same, but use a specific zip file path
+
+Other:
+  --dry-run         Show what would happen without doing it
+  -h, --help        Show this help
+EOF
+    exit 0
+}
+
+# ── Ask before dangerous things ──────────────────────────────────────────────
+confirm() {
+    local prompt="$1"
+    if [[ "$FORCE" == true ]] || [[ -n "${2:-}" ]]; then
+        return 0
+    fi
+    printf '%s (y/n): ' "$prompt"
+    read r
+    [[ "$r" == "y" ]] || die "user abort"
+}
+
+# ── Platform-aware install hints ─────────────────────────────────────────────
+install_hint() {
+    local tool="$1"
+    local os
+    os="$(uname -s)"
+    case "$tool" in
+        gh)
+            case "$os" in
+                Darwin) echo "Install with:  brew install gh" ;;
+                Linux)  echo "Install with:  sudo apt install gh  OR  sudo dnf install gh" ;;
+                *)      echo "See: https://cli.github.com/" ;;
+            esac
+            ;;
+        gpg)
+            case "$os" in
+                Darwin) echo "Install with:  brew install gnupg" ;;
+                Linux)  echo "Install with:  sudo apt install gnupg" ;;
+                *)      echo "See: https://gnupg.org/download/" ;;
+            esac
+            ;;
+        unix2dos)
+            case "$os" in
+                Darwin) echo "Install with:  brew install dos2unix" ;;
+                Linux)  echo "Install with:  sudo apt install dos2unix" ;;
+                *)      echo "Search your package manager for dos2unix" ;;
+            esac
+            ;;
+        python3)
+            case "$os" in
+                Darwin) echo "Install with:  brew install python3" ;;
+                Linux)  echo "Install with:  sudo apt install python3" ;;
+                *)      echo "See: https://www.python.org/downloads/" ;;
+            esac
+            ;;
+    esac
+}
+
+# ── Prerequisite checks ─────────────────────────────────────────────────────
+check_prereqs() {
+    section "Prerequisites"
+
+    local missing=()
+
+    # Always needed for build/draft/publish
+    if [[ "$MODE" != "refresh-openssl" ]]; then
+        for cmd in git sed tar zip; do
+            if ! command -v "$cmd" &>/dev/null; then
+                missing+=("$cmd")
+            fi
+        done
+    fi
+
+    # GPG: required for --sign and --draft, optional otherwise
+    if [[ "$SKIP_SIGN" == false ]]; then
+        if ! command -v gpg &>/dev/null; then
+            err "gpg is required for signing. $(install_hint gpg)"
+            missing+=("gpg")
+        fi
+    fi
+
+    # Windows build optional tools
+    if [[ "$SKIP_WIN" == false && "$MODE" == "build" || "$MODE" == "draft" ]]; then
+        if ! command -v python3 &>/dev/null; then
+            warn "python3 not found — Windows HTML doc conversion will be skipped"
+            warn "$(install_hint python3)"
+        elif ! python3 -c "import markdown" &>/dev/null 2>&1; then
+            warn "python3 markdown module not found — install with: pip3 install markdown"
+        fi
+        if ! command -v unix2dos &>/dev/null; then
+            warn "unix2dos not found — Windows line-ending conversion will be skipped"
+            warn "$(install_hint unix2dos)"
+        fi
+    fi
+
+    # gh: required for --draft and --publish
+    if [[ "$MODE" == "draft" || "$MODE" == "publish" ]]; then
+        if ! command -v gh &>/dev/null; then
+            err "GitHub CLI (gh) is required for --${MODE}."
+            err "$(install_hint gh)"
+            missing+=("gh")
+        else
+            # Verify gh is authenticated
+            if ! gh auth status &>/dev/null 2>&1; then
+                err "GitHub CLI is not authenticated. Run: gh auth login"
+                missing+=("gh-auth")
+            fi
+        fi
+    fi
+
+    # refresh-openssl just needs unzip
+    if [[ "$MODE" == "refresh-openssl" ]]; then
+        if ! command -v unzip &>/dev/null; then
+            missing+=("unzip")
+        fi
+    fi
+
+    if (( ${#missing[@]} > 0 )); then
+        die "Missing required tools: ${missing[*]}"
+    fi
+
+    ok "Required tools present"
+
+    # Show tool versions for reproducibility
+    if command -v git &>/dev/null; then
+        info "git  $(git --version | awk '{print $3}')"
+    fi
+    if [[ "$SKIP_SIGN" == false ]] && command -v gpg &>/dev/null; then
+        info "gpg  $(gpg --version | head -1)"
+    fi
+    if [[ "$MODE" == "draft" || "$MODE" == "publish" ]] && command -v gh &>/dev/null; then
+        info "gh   $(gh --version | head -1 | awk '{print $3}')"
+    fi
+}
+
+# ── Git state checks ────────────────────────────────────────────────────────
+check_git_state() {
+    if [[ ! -d .git ]]; then
+        die "Not a git repository. Run from the easy-rsa repo root."
+    fi
+
+    # Warn about dirty working tree
+    if ! git diff --quiet HEAD 2>/dev/null; then
+        if [[ "$MODE" == "draft" && "$FORCE" != true ]]; then
+            die "Working tree has uncommitted changes. Commit or stash first, or use --force."
+        else
+            warn "Working tree has uncommitted changes"
+        fi
+    fi
+
+    # Also check for untracked files that might matter
+    local untracked
+    untracked=$(git ls-files --others --exclude-standard -- easyrsa3/ doc/ ChangeLog 2>/dev/null)
+    if [[ -n "$untracked" ]]; then
+        warn "Untracked files in source directories:"
+        while IFS= read -r f; do
+            warn "  $f"
+        done <<< "$untracked"
+    fi
+}
+
+# ── Version detection ────────────────────────────────────────────────────────
+# Parse a version string "M.m.p" into components
+parse_version() {
+    local ver="$1"
+    VER_MAJOR="${ver%%.*}"
+    local rest="${ver#*.}"
+    VER_MINOR="${rest%%.*}"
+    VER_PATCH="${rest#*.}"
+}
+
+# Get the latest release tag (strips leading 'v')
+get_latest_tag_version() {
+    local tag
+    tag=$(git tag --sort=-version:refname --list 'v[0-9]*' | head -1)
+    if [[ -z "$tag" ]]; then
+        echo ""
+        return
+    fi
+    echo "${tag#v}"
+}
+
+# Get the first (most recent) version from the ChangeLog that has no git tag
+get_changelog_unreleased() {
+    # Match lines like "3.2.7 (2026-09-19)" or "3.2.7" at start of line
+    while IFS= read -r line; do
+        if [[ "$line" =~ ^([0-9]+\.[0-9]+\.[0-9]+) ]]; then
+            local cl_ver="${BASH_REMATCH[1]}"
+            if ! git rev-parse "v${cl_ver}" &>/dev/null 2>&1; then
+                echo "$cl_ver"
+                return
+            fi
+            # First tagged version = everything above was unreleased; stop
+            return
+        fi
+    done < ChangeLog
+}
+
+bump_version() {
+    local base="$1" level="${2:-patch}"
+    parse_version "$base"
+    case "$level" in
+        major) echo "$(( VER_MAJOR + 1 )).0.0" ;;
+        minor) echo "${VER_MAJOR}.$(( VER_MINOR + 1 )).0" ;;
+        patch) echo "${VER_MAJOR}.${VER_MINOR}.$(( VER_PATCH + 1 ))" ;;
+        *)     die "Invalid bump level: $level (use major, minor, or patch)" ;;
+    esac
+}
+
+auto_detect_version() {
+    section "Version Detection"
+
+    if [[ -n "$VERSION" ]]; then
+        info "Explicit version: ${BOLD}${VERSION}${RESET}"
+        return
+    fi
+
+    local latest_tag unreleased
+    latest_tag=$(get_latest_tag_version)
+
+    if [[ -z "$latest_tag" ]]; then
+        die "No version tags found and no --version specified"
+    fi
+
+    info "Latest tag: ${BOLD}v${latest_tag}${RESET}"
+
+    local commits_since
+    commits_since=$(git rev-list "v${latest_tag}"..HEAD --count 2>/dev/null || echo "?")
+    info "Commits since tag: ${commits_since}"
+
+    # Strategy 1: Check ChangeLog for an unreleased version
+    unreleased=$(get_changelog_unreleased)
+    if [[ -n "$unreleased" && -z "$BUMP" ]]; then
+        VERSION="$unreleased"
+        info "Detected from ChangeLog: ${BOLD}${VERSION}${RESET} (no matching tag)"
+        return
+    fi
+
+    # Strategy 2: Bump from latest tag
+    local level="${BUMP:-patch}"
+    VERSION=$(bump_version "$latest_tag" "$level")
+    info "Bumped ${level} from ${latest_tag}: ${BOLD}${VERSION}${RESET}"
+}
+
+# ── Dist clean ───────────────────────────────────────────────────────────────
+dist_clean() {
+    section "Preparing Build Directory"
+
+    if [[ -e "$DIST_ROOT" ]]; then
+        confirm "Remove existing DIST_ROOT at: '$DIST_ROOT' ?" "$DISTCLEAN"
+        rm -rf "$DIST_ROOT" || die "dist_clean failed to rm"
+        ok "Removed old ${DIST_ROOT}"
+    fi
+
+    # Remove any leftover test PKI
+    if [[ -d "easyrsa3/pki" ]]; then
+        warn "Found test pki directory, removing..."
+        rm -rf easyrsa3/pki
+    fi
+
+    mkdir -p "$DIST_ROOT" || die "dist_clean failed to mkdir"
+    ok "Created ${DIST_ROOT}/"
+}
+
+# ── Stage Unix ───────────────────────────────────────────────────────────────
+stage_unix() {
+    section "Staging Unix"
+
+    local pv="$PRODUCT-$VERSION"
+    mkdir -p "$DIST_ROOT/unix/$pv"
+
+    local src_files="easyrsa3/. Licensing/. COPYING.md ChangeLog README.md README.quickstart.md doc"
+    local f
+    for f in $src_files; do
+        cp -R "$SRC_ROOT/$f" "$DIST_ROOT/unix/$pv/" || die "failed to copy $f"
+    done
+    ok "Copied source files"
+
+    # Stamp version info into the easyrsa script
+    local head_hash
+    head_hash=$(git rev-parse HEAD)
+    # FreeBSD does not accept -i without argument in a way also acceptable by GNU sed
+    sed -i.tmp -e "s/~VER~/$VERSION/" \
+               -e "s/~DATE~/$(date)/" \
+               -e "s/~HOST~/$(hostname -s)/" \
+               -e "s/~GITHEAD~/$head_hash/" \
+               "$DIST_ROOT/unix/$pv/easyrsa" || die "Cannot update easyrsa version data"
+    rm -f "$DIST_ROOT/unix/$pv/easyrsa.tmp"
+    ok "Stamped version ${VERSION} into easyrsa"
+
+    # Exclude files not shipped
+    rm -rf "$DIST_ROOT/unix/$pv/doc/TODO" || die "failed rm TODO"
+
+    info "Staged: ${DIM}${DIST_ROOT}/unix/${pv}/${RESET}"
+}
+
+# ── Stage Windows ────────────────────────────────────────────────────────────
+stage_win() {
+    section "Staging Windows"
+
+    local pv="$PRODUCT-$VERSION"
+    local win head_hash
+    head_hash=$(git rev-parse HEAD)
+
+    for win in win32 win64; do
+        info "Building ${BOLD}${win}${RESET} distribution..."
+
+        mkdir -p "$DIST_ROOT/$win/$pv"
+        mkdir -p "$DIST_ROOT/$win/$pv/doc"
+
+        # Convert markdown docs to HTML (working on temp copies, not source tree)
+        local f
+        for f in doc/*.md README.md README.quickstart.md COPYING.md; do
+            local tmp_md
+            tmp_md=$(mktemp)
+            sed -e "s/~~~/$VERSION/" "$SRC_ROOT/$f" > "$tmp_md"
+            if command -v python3 &>/dev/null && python3 -c "import markdown" &>/dev/null 2>&1; then
+                python3 -m markdown "$tmp_md" \
+                    > "$DIST_ROOT/$win/$pv/${f%.md}.html" \
+                    || die "Failed to convert $f to HTML"
+            else
+                # Fallback: copy the markdown with version substituted
+                cp "$tmp_md" "$DIST_ROOT/$win/$pv/$f"
+            fi
+            rm -f "$tmp_md"
+        done
+
+        # Copy core files
+        local src_files="easyrsa3/. ChangeLog COPYING.md Licensing distro/windows/Licensing distro/windows/bin"
+        for f in $src_files; do
+            cp -R "$SRC_ROOT/$f" "$DIST_ROOT/$win/$pv/" || die "failed to copy $f"
+        done
+
+        # Copy arch-specific OpenSSL binaries
+        local ossl_found=false
+        for f in "$SRC_ROOT/distro/windows/$win"/lib* "$SRC_ROOT/distro/windows/$win/openssl.exe"; do
+            if [[ -e "$f" ]]; then
+                cp -R "$f" "$DIST_ROOT/$win/$pv/" || die "failed to copy $f"
+                ossl_found=true
+            fi
+        done
+        if [[ "$ossl_found" == false ]]; then
+            warn "No OpenSSL binaries found in distro/windows/$win/"
+            warn "Run with --refresh-openssl to update them"
+        fi
+
+        # Copy Windows-specific files with line-ending conversion
+        local wf
+        for wf in README-Windows.txt EasyRSA-Start.bat; do
+            cp -R "$SRC_ROOT/distro/windows/$wf" "$DIST_ROOT/$win/$pv/" \
+                || die "failed to copy $wf"
+            if command -v unix2dos &>/dev/null; then
+                unix2dos "$DIST_ROOT/$win/$pv/$wf" 2>/dev/null \
+                    || die "unix2dos conversion failed for $wf"
+            fi
+        done
+
+        # Stamp version
+        sed -i.tmp -e "s/~VER~/$VERSION/" \
+                   -e "s/~DATE~/$(date)/" \
+                   -e "s/~HOST~/$(hostname -s)/" \
+                   -e "s/~GITHEAD~/$head_hash/" \
+                   "$DIST_ROOT/$win/$pv/easyrsa" || die "Cannot update easyrsa version data"
+        rm -f "$DIST_ROOT/$win/$pv/easyrsa.tmp"
+
+        # Exclude files not shipped
+        rm -rf "$DIST_ROOT/$win/$pv/doc/TODO" || die "failed rm TODO"
+
+        ok "Staged ${win}"
+    done
+
+    info "Staged: ${DIM}${DIST_ROOT}/{win32,win64}/${pv}/${RESET}"
+}
+
+# ── GPG sign and verify ─────────────────────────────────────────────────────
+sign_verify() {
+    local file="$1"
+
+    if ! command -v gpg &>/dev/null; then
+        warn "gpg not found — skipping signature for $(basename "$file")"
+        return 1
+    fi
+
+    if [[ ! -f "$file" ]]; then
+        warn "File not found for signing: $file"
+        return 1
+    fi
+
+    info "Signing $(basename "$file")..."
+    if ! gpg -qb "$file" 2>/dev/null; then
+        warn "GPG signing failed for $(basename "$file")"
+        return 1
+    fi
+
+    if ! gpg -q --verify "${file}.sig" 2>/dev/null; then
+        warn "GPG verification failed for $(basename "$file")"
+        return 1
+    fi
+
+    ok "Signed and verified: $(basename "$file")"
+}
+
+# ── Generate SHA256 checksums ────────────────────────────────────────────────
+generate_checksums() {
+    local dir="$1"
+    section "Checksums"
+
+    local checksum_file="${dir}/${PRODUCT}-${VERSION}.sha256"
+    local shabin
+
+    if command -v sha256sum &>/dev/null; then
+        shabin="sha256sum"
+    elif command -v shasum &>/dev/null; then
+        shabin="shasum -a 256"
+    else
+        warn "No sha256sum or shasum found — skipping checksums"
+        return
+    fi
+
+    (
+        cd "$dir"
+        local f
+        for f in *.tgz *.zip; do
+            [[ -e "$f" ]] || continue
+            $shabin "$f"
+        done
+    ) > "$checksum_file"
+
+    ok "Checksums written to $(basename "$checksum_file")"
+    while IFS= read -r line; do
+        printf '       %s\n' "$line"
+    done < "$checksum_file"
+}
+
+# ── Create archives ─────────────────────────────────────────────────────────
+make_tar() {
+    local pv="$PRODUCT-$VERSION"
+    info "Creating Unix tarball..."
+
+    (cd "$DIST_ROOT/unix/" && tar -czf "../${pv}.tgz" "$pv") \
+        || die "tar failed"
+    ok "Created ${DIST_ROOT}/${pv}.tgz"
+
+    if [[ "$SKIP_SIGN" == false ]]; then
+        sign_verify "$DIST_ROOT/${pv}.tgz"
+    fi
+}
+
+make_zip() {
+    local pv="$PRODUCT-$VERSION"
+
+    local win
+    for win in win32 win64; do
+        info "Creating ${win} zip..."
+
+        (cd "$DIST_ROOT/$win/" && zip -qr "../${pv}-${win}.zip" "$pv") \
+            || die "zip failed for $win"
+        ok "Created ${DIST_ROOT}/${pv}-${win}.zip"
+
+        if [[ "$SKIP_SIGN" == false ]]; then
+            sign_verify "$DIST_ROOT/${pv}-${win}.zip"
+        fi
+    done
+}
+
+# ── ChangeLog management ────────────────────────────────────────────────────
+changelog_has_version() {
+    grep -qE "^${VERSION//./\\.}( |$)" ChangeLog
+}
+
+update_changelog_date() {
+    section "ChangeLog"
+
+    local today
+    today=$(date +%Y-%m-%d)
+
+    if ! changelog_has_version; then
+        # Insert a new version header after the title line
+        info "Adding new entry for ${VERSION} to ChangeLog"
+        sed -i.tmp -e "/^Easy-RSA 3 ChangeLog/a\\
+\\
+${VERSION} (${today})\\
+\\
+   * (pending release notes)" ChangeLog
+        rm -f ChangeLog.tmp
+        ok "Added ${VERSION} (${today}) header to ChangeLog"
+    else
+        # Update or add the date on the existing header
+        local existing_line
+        existing_line=$(grep -E "^${VERSION//./\\.}" ChangeLog | head -1)
+
+        if [[ "$existing_line" =~ \(.*\) ]]; then
+            # Has a date already — update it
+            local old_date="${BASH_REMATCH[0]}"
+            if [[ "$old_date" == "(${today})" ]]; then
+                ok "ChangeLog already has ${VERSION} (${today})"
+            else
+                sed -i.tmp -e "s/^${VERSION//./\\.} ${old_date//\//\\/}/${VERSION} (${today})/" ChangeLog
+                rm -f ChangeLog.tmp
+                ok "Updated ChangeLog date: ${old_date} → (${today})"
+            fi
+        else
+            # Has version but no date — add it
+            sed -i.tmp -e "s/^${VERSION//./\\.}$/${VERSION} (${today})/" ChangeLog
+            rm -f ChangeLog.tmp
+            ok "Added date to ChangeLog: ${VERSION} (${today})"
+        fi
+    fi
+}
+
+# ── Extract release notes from ChangeLog ─────────────────────────────────────
+get_release_notes() {
+    local ver="$1"
+    local in_section=false
+    local notes=""
+
+    while IFS= read -r line; do
+        if [[ "$line" =~ ^${ver//./\\.} ]]; then
+            in_section=true
+            continue
+        fi
+        # Next version header = end of section
+        if $in_section && [[ "$line" =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]]; then
+            break
+        fi
+        if $in_section; then
+            notes+="${line}"$'\n'
+        fi
+    done < ChangeLog
+
+    # Trim leading/trailing blank lines
+    echo "$notes" | sed -e '/./,$!d' -e :a -e '/^\n*$/{$d;N;ba;}'
+}
+
+# ── GitHub draft release ─────────────────────────────────────────────────────
+create_draft_release() {
+    section "GitHub Draft Release"
+
+    local tag="v${VERSION}"
+
+    # Update ChangeLog and commit
+    update_changelog_date
+
+    if ! git diff --quiet ChangeLog 2>/dev/null; then
+        info "Committing ChangeLog update..."
+        git add ChangeLog
+        git commit -m "Update ChangeLog for release ${VERSION}" \
+            || die "git commit failed"
+        ok "Committed ChangeLog"
+    fi
+
+    # Create annotated tag
+    if git rev-parse "$tag" &>/dev/null 2>&1; then
+        warn "Tag ${tag} already exists — skipping tag creation"
+    else
+        info "Creating annotated tag ${BOLD}${tag}${RESET}..."
+        git tag -a "$tag" -m "Release ${VERSION}" \
+            || die "git tag failed"
+        ok "Created tag ${tag}"
+    fi
+
+    # Push
+    info "Pushing to origin..."
+    git push origin HEAD --follow-tags \
+        || die "git push failed"
+    ok "Pushed to origin"
+
+    # Collect all release assets: archives, signatures, checksums
+    local assets=()
+    local f
+    for f in "$DIST_ROOT"/*.tgz "$DIST_ROOT"/*.zip "$DIST_ROOT"/*.sig "$DIST_ROOT"/*.sha256; do
+        [[ -e "$f" ]] && assets+=("$f")
+    done
+
+    if (( ${#assets[@]} == 0 )); then
+        warn "No dist artifacts found to attach"
+    else
+        info "Release assets to upload:"
+        for f in "${assets[@]}"; do
+            printf '       %s\n' "$(basename "$f")"
+        done
+    fi
+
+    # Build release notes from ChangeLog
+    local notes
+    notes=$(get_release_notes "$VERSION")
+
+    info "Creating draft pre-release on GitHub..."
+
+    # Build the gh command arguments
+    local gh_args=(
+        gh release create "$tag"
+        --draft
+        --prerelease
+        --title "EasyRSA ${VERSION}"
+        --notes "$notes"
+    )
+
+    # Append each asset
+    for f in "${assets[@]}"; do
+        gh_args+=("$f")
+    done
+
+    if "${gh_args[@]}"; then
+        ok "Draft pre-release created: ${tag}"
+        local url
+        url=$(gh release view "$tag" --json url -q .url 2>/dev/null || echo "")
+        if [[ -n "$url" ]]; then
+            info "Review at: ${BOLD}${url}${RESET}"
+        fi
+    else
+        die "gh release create failed"
+    fi
+}
+
+# ── Publish release ──────────────────────────────────────────────────────────
+publish_release() {
+    section "Publish GitHub Release"
+
+    local tag="v${VERSION}"
+
+    # Verify the release exists
+    if ! gh release view "$tag" &>/dev/null 2>&1; then
+        die "No release found for ${tag}. Create one first with --draft."
+    fi
+
+    local is_draft
+    is_draft=$(gh release view "$tag" --json isDraft -q .isDraft 2>/dev/null)
+    if [[ "$is_draft" != "true" ]]; then
+        warn "Release ${tag} is not a draft — it may already be published"
+        confirm "Proceed anyway?" ""
+    fi
+
+    # Show what's attached before publishing
+    info "Release assets:"
+    gh release view "$tag" --json assets -q '.assets[].name' 2>/dev/null | while IFS= read -r name; do
+        printf '       %s\n' "$name"
+    done
+
+    confirm "Publish release ${tag}?" ""
+
+    info "Publishing release ${BOLD}${tag}${RESET}..."
+    gh release edit "$tag" --draft=false --prerelease=false \
+        || die "gh release edit failed"
+
+    ok "Release ${tag} is now published"
+    local url
+    url=$(gh release view "$tag" --json url -q .url 2>/dev/null || echo "")
+    if [[ -n "$url" ]]; then
+        info "URL: ${BOLD}${url}${RESET}"
+    fi
+}
+
+# ── Verify existing artifacts ────────────────────────────────────────────────
+verify_artifacts() {
+    section "Verifying Artifacts"
+
+    local pv="$PRODUCT-$VERSION"
+    local pass=0
+    local fail=0
+
+    # Determine which archives to expect
+    local expected_archives=()
+    if [[ "$SKIP_UNIX" == false ]]; then
+        expected_archives+=("${DIST_ROOT}/${pv}.tgz")
+    fi
+    if [[ "$SKIP_WIN" == false ]]; then
+        expected_archives+=("${DIST_ROOT}/${pv}-win32.zip")
+        expected_archives+=("${DIST_ROOT}/${pv}-win64.zip")
+    fi
+
+    # 1. Check archives exist
+    info "Checking archives..."
+    local f
+    for f in "${expected_archives[@]}"; do
+        if [[ -f "$f" ]]; then
+            ok "Found $(basename "$f")"
+            (( pass++ ))
+        else
+            err "Missing $(basename "$f")"
+            (( fail++ ))
+        fi
+    done
+
+    # 2. Verify GPG signatures
+    info "Checking GPG signatures..."
+    if ! command -v gpg &>/dev/null; then
+        warn "gpg not found — skipping signature verification"
+    else
+        for f in "${expected_archives[@]}"; do
+            local sig="${f}.sig"
+            if [[ ! -f "$sig" ]]; then
+                warn "No signature file: $(basename "$sig")"
+                (( fail++ ))
+                continue
+            fi
+            if [[ ! -f "$f" ]]; then
+                continue  # already reported missing above
+            fi
+            if gpg -q --verify "$sig" 2>/dev/null; then
+                ok "GPG valid: $(basename "$sig")"
+                (( pass++ ))
+            else
+                err "GPG INVALID: $(basename "$sig")"
+                (( fail++ ))
+            fi
+        done
+    fi
+
+    # 3. Verify SHA256 checksums
+    info "Checking SHA256 checksums..."
+    local checksum_file="${DIST_ROOT}/${pv}.sha256"
+    if [[ ! -f "$checksum_file" ]]; then
+        warn "No checksum file found: $(basename "$checksum_file")"
+        (( fail++ ))
+    else
+        local shabin=""
+        if command -v sha256sum &>/dev/null; then
+            shabin="sha256sum"
+        elif command -v shasum &>/dev/null; then
+            shabin="shasum -a 256"
+        fi
+
+        if [[ -z "$shabin" ]]; then
+            warn "No sha256sum or shasum found — skipping checksum verification"
+        else
+            # Verify each line in the checksum file
+            while IFS= read -r line; do
+                local expected_hash file_name
+                expected_hash=$(echo "$line" | awk '{print $1}')
+                file_name=$(echo "$line" | awk '{print $2}')
+                # Strip any leading * or ./ from filename
+                file_name="${file_name#\*}"
+                file_name="${file_name#./}"
+
+                local full_path="${DIST_ROOT}/${file_name}"
+                if [[ ! -f "$full_path" ]]; then
+                    warn "Checksum entry for missing file: $file_name"
+                    (( fail++ ))
+                    continue
+                fi
+
+                local actual_hash
+                actual_hash=$($shabin "$full_path" | awk '{print $1}')
+                if [[ "$actual_hash" == "$expected_hash" ]]; then
+                    ok "SHA256 match: $file_name"
+                    (( pass++ ))
+                else
+                    err "SHA256 MISMATCH: $file_name"
+                    err "  expected: $expected_hash"
+                    err "  actual:   $actual_hash"
+                    (( fail++ ))
+                fi
+            done < "$checksum_file"
+        fi
+    fi
+
+    # Summary
+    section "Verification Summary"
+    printf '  %sPassed: %d%s\n' "$GREEN" "$pass" "$RESET"
+    if (( fail > 0 )); then
+        printf '  %sFailed: %d%s\n' "$RED" "$fail" "$RESET"
+        die "Verification failed"
+    else
+        printf '  %sFailed: %d%s\n' "$DIM" "$fail" "$RESET"
+        ok "All checks passed"
+    fi
+}
+
+# ── Refresh OpenSSL Windows binaries ─────────────────────────────────────────
+refresh_openssl() {
+    section "Refresh OpenSSL Binaries"
+
+    local zip_path="$OPENSSL_ZIP"
+
+    # Auto-find the latest openssl zip if not specified
+    if [[ -z "$zip_path" ]]; then
+        info "Searching for OpenSSL builds in \$HOME..."
+        # Look for openssl-*.zip files, sorted newest first
+        zip_path=$(ls -t "$HOME"/openssl-*.zip 2>/dev/null | head -1 || true)
+        if [[ -z "$zip_path" ]]; then
+            err "No openssl-*.zip found in $HOME"
+            err "Build OpenSSL with:  ~/ersa-home/build_openssl_v2.sh"
+            err "Or specify a path:   --refresh-openssl=/path/to/openssl-3.x.x.zip"
+            die "No OpenSSL zip available"
+        fi
+        info "Auto-detected: ${BOLD}${zip_path}${RESET}"
+    fi
+
+    if [[ ! -f "$zip_path" ]]; then
+        die "File not found: $zip_path"
+    fi
+
+    # Show zip contents
+    info "Archive contents:"
+    unzip -l "$zip_path" | tail -n +4 | head -n -2 | while IFS= read -r line; do
+        printf '       %s\n' "$line"
+    done
+
+    confirm "Extract and update distro/windows/ ?" ""
+
+    # Extract to temp directory
+    local tmpdir
+    tmpdir=$(mktemp -d)
+    trap "rm -rf '$tmpdir'" RETURN
+    unzip -qo "$zip_path" -d "$tmpdir"
+
+    # Update win32
+    local arch
+    for arch in win32 win64; do
+        local src_dir="$tmpdir/$arch"
+        local dst_dir="distro/windows/$arch"
+
+        if [[ ! -d "$src_dir" ]]; then
+            warn "No $arch directory in zip — skipping"
+            continue
+        fi
+
+        mkdir -p "$dst_dir"
+        local count=0
+        local f
+        for f in "$src_dir"/*; do
+            [[ -f "$f" ]] || continue
+            cp "$f" "$dst_dir/"
+            (( count++ ))
+        done
+        ok "Updated ${dst_dir}/ (${count} files)"
+    done
+
+    # Show what we have now
+    section "Current OpenSSL Binaries"
+    for arch in win32 win64; do
+        local exe="distro/windows/$arch/openssl.exe"
+        if [[ -f "$exe" ]]; then
+            local size
+            if stat --version &>/dev/null 2>&1; then
+                size=$(stat -c%s "$exe")
+            else
+                size=$(stat -f%z "$exe")
+            fi
+            info "$arch/openssl.exe  ($(awk "BEGIN {printf \"%.1fM\", $size/1048576}"))"
+        else
+            warn "$arch/openssl.exe  NOT FOUND"
+        fi
+
+        # List DLLs
+        for dll in "distro/windows/$arch"/lib*.dll; do
+            [[ -f "$dll" ]] || continue
+            info "$arch/$(basename "$dll")"
+        done
+    done
+
+    ok "OpenSSL binaries refreshed"
+    info "Don't forget to commit the updated binaries before building a release"
+}
+
+# ── Build summary ────────────────────────────────────────────────────────────
+build_summary() {
+    section "Build Summary"
+
+    local pv="$PRODUCT-$VERSION"
+    printf '  %-20s %s\n' "Product:"  "$PRODUCT"
+    printf '  %-20s %s\n' "Version:"  "$VERSION"
+    printf '  %-20s %s\n' "Git HEAD:" "$(git rev-parse --short HEAD)"
+    printf '  %-20s %s\n' "Dist root:" "$DIST_ROOT"
+
+    if [[ "$SKIP_UNIX" == false ]]; then
+        printf '  %-20s %s\n' "Unix tarball:" "${DIST_ROOT}/${pv}.tgz"
+    fi
+    if [[ "$SKIP_WIN" == false ]]; then
+        printf '  %-20s %s\n' "Win32 zip:" "${DIST_ROOT}/${pv}-win32.zip"
+        printf '  %-20s %s\n' "Win64 zip:" "${DIST_ROOT}/${pv}-win64.zip"
+    fi
+    if [[ "$SKIP_SIGN" == false ]]; then
+        printf '  %-20s %s\n' "Signed:" "yes (GPG + SHA256)"
+    fi
+
+    # List all produced files with sizes
+    printf '\n  %s\n' "Artifacts:"
+    local f
+    for f in "$DIST_ROOT"/*.tgz "$DIST_ROOT"/*.zip "$DIST_ROOT"/*.sig "$DIST_ROOT"/*.sha256; do
+        [[ -e "$f" ]] || continue
+        local size
+        if stat --version &>/dev/null 2>&1; then
+            size=$(stat -c%s "$f")  # GNU
+        else
+            size=$(stat -f%z "$f")  # BSD/macOS
+        fi
+        # Human-readable size
+        if (( size > 1048576 )); then
+            printf '    %-40s %s\n' "$(basename "$f")" "$(awk "BEGIN {printf \"%.1fM\", $size/1048576}")"
+        elif (( size > 1024 )); then
+            printf '    %-40s %s\n' "$(basename "$f")" "$(awk "BEGIN {printf \"%.1fK\", $size/1024}")"
+        else
+            printf '    %-40s %s\n' "$(basename "$f")" "${size}B"
+        fi
+    done
+
+    printf '  %-20s %s\n' "Total time:" "$(elapsed "$SCRIPT_START")"
+}
+
+# ── Dry-run wrapper ──────────────────────────────────────────────────────────
+run_build() {
+    if [[ "$DRY_RUN" == true ]]; then
+        section "Dry Run — would perform these steps"
+        [[ "$SKIP_UNIX" == false ]] && info "Stage Unix distribution"
+        [[ "$SKIP_WIN"  == false ]] && info "Stage Windows distributions (win32, win64)"
+        [[ "$SKIP_TAR"  == false ]] && info "Create Unix tarball"
+        [[ "$SKIP_ZIP"  == false ]] && info "Create Windows zip files"
+        [[ "$SKIP_SIGN" == false ]] && info "GPG-sign all archives and generate SHA256 checksums"
+        [[ "$MODE" == "draft" ]]    && info "Update ChangeLog, commit, tag, push, create draft GitHub release"
+        [[ "$MODE" == "draft" ]]    && info "Upload archives + .sig + .sha256 as release assets"
+        printf '\n%sDry run complete — no changes made.%s\n' "$DIM" "$RESET"
+        return
+    fi
+
+    dist_clean
+
+    local t_stage
+    t_stage=$(date +%s)
+
+    [[ "$SKIP_UNIX" == false ]] && stage_unix
+    [[ "$SKIP_WIN"  == false ]] && stage_win
+
+    ok "Staging complete ($(elapsed "$t_stage"))"
+
+    local t_archive
+    t_archive=$(date +%s)
+
+    [[ "$SKIP_TAR" == false ]] && make_tar
+    [[ "$SKIP_ZIP" == false ]] && make_zip
+
+    ok "Archives complete ($(elapsed "$t_archive"))"
+
+    # Generate checksums when we have archives
+    if [[ "$SKIP_TAR" == false || "$SKIP_ZIP" == false ]]; then
+        generate_checksums "$DIST_ROOT"
+    fi
+
+    if [[ "$MODE" == "draft" ]]; then
+        create_draft_release
+    fi
+
+    build_summary
+}
+
+# ── Main ─────────────────────────────────────────────────────────────────────
+main() {
+    SCRIPT_START=$(date +%s)
+
+    section "Easy-RSA Distribution Builder"
+
+    # --draft automatically enables signing
+    if [[ "$MODE" == "draft" && "$SKIP_SIGN" == true ]]; then
+        info "Enabling GPG signing (required for --draft)"
+        SKIP_SIGN=false
+    fi
+
+    check_prereqs
+
+    case "$MODE" in
+        refresh-openssl)
+            refresh_openssl
+            ;;
+        build|draft)
+            check_git_state
+            auto_detect_version
+            run_build
+            ;;
+        publish)
+            check_git_state
+            auto_detect_version
+            publish_release
+            ;;
+        verify)
+            check_git_state
+            auto_detect_version
+            verify_artifacts
+            ;;
+    esac
+
+    printf '\n%s  Done.%s\n\n' "$GREEN" "$RESET"
+}
+
+# ── Parse CLI options ────────────────────────────────────────────────────────
+while [[ $# -gt 0 ]]; do
+    cmd="${1%%=*}"
+    val="${1#*=}"
+    [[ "$1" == "$cmd" ]] && val=""
+    case "$cmd" in
+        --version)
+            [[ -z "$val" ]] && die "empty $cmd not allowed"
+            VERSION="$val"
+            ;;
+        --bump)
+            [[ -z "$val" ]] && die "empty $cmd not allowed"
+            BUMP="$val"
+            ;;
+        --dist-root)
+            [[ -z "$val" ]] && die "empty $cmd not allowed"
+            DIST_ROOT="$val"
+            ;;
+        --src-root)
+            [[ -z "$val" ]] && die "empty $cmd not allowed"
+            SRC_ROOT="$val"
+            ;;
+        --bin-dest)
+            [[ -z "$val" ]] && die "empty $cmd not allowed"
+            BIN_DEST="$val"
+            ;;
+        --sign)
+            SKIP_SIGN=false
+            ;;
+        --dist-clean)
+            DISTCLEAN=1
+            ;;
+        --no-windows)
+            SKIP_WIN=true
+            SKIP_ZIP=true
+            ;;
+        --no-unix)
+            SKIP_UNIX=true
+            SKIP_TAR=true
+            ;;
+        --no-compress)
+            SKIP_ZIP=true
+            SKIP_TAR=true
+            ;;
+        --draft)
+            MODE="draft"
+            ;;
+        -p|--publish)
+            MODE="publish"
+            ;;
+        --verify)
+            MODE="verify"
+            ;;
+        --refresh-openssl)
+            MODE="refresh-openssl"
+            [[ -n "$val" ]] && OPENSSL_ZIP="$val"
+            ;;
+        --dry-run)
+            DRY_RUN=true
+            ;;
+        --force)
+            FORCE=true
+            ;;
+        -h|--help|help|-help)
+            usage
+            ;;
+        *)
+            die "Unknown option: $1 — use --help for usage"
+            ;;
+    esac
+    shift
+done
+
+main

@@ -1,9 +1,163 @@
 Building Easy-RSA 3
 ===
 
-This document serves as the packaging reference.
+This document serves as the packaging and release reference.
 
-Using the buildscript
+Build Scripts
+---
+
+There are two build scripts available:
+
+  * `build/build-dist.sh` -- the original POSIX shell packager
+  * `build/build-dist-v2.sh` -- improved bash packager with release automation
+
+The v2 script is recommended for new releases. It is a superset of the
+original and adds version auto-detection, GitHub release management, artifact
+signing, verification, and OpenSSL binary management.
+
+Quick Start
+---
+
+Build a distribution package (version auto-detected from ChangeLog + tags):
+
+    ./build/build-dist-v2.sh --dist-clean
+
+Build with an explicit version:
+
+    ./build/build-dist-v2.sh --version=3.2.7 --dist-clean
+
+Build, sign, and create a draft GitHub pre-release:
+
+    ./build/build-dist-v2.sh --draft --dist-clean
+
+Publish a draft release when ready:
+
+    ./build/build-dist-v2.sh -p
+
+Preview what would happen without making changes:
+
+    ./build/build-dist-v2.sh --draft --dry-run
+
+Using the v2 buildscript
+---
+
+### Version Detection
+
+When no `--version` is given, the script auto-detects the next version:
+
+ 1. Scans the ChangeLog for the first version without a matching git tag
+ 2. Falls back to bumping the latest tag's patch number
+
+Override with `--bump=major|minor|patch` to control the increment level.
+
+### Build Modes
+
+**Default build** (`./build/build-dist-v2.sh`):
+Stages files, creates archives (.tgz for Unix, .zip for Windows).
+Optionally signs with `--sign`.
+
+**Draft release** (`--draft`):
+Performs a full build with GPG signing (auto-enabled), then:
+
+ * Updates the ChangeLog date for the release version
+ * Commits the ChangeLog update
+ * Creates an annotated git tag (`vM.m.p`)
+ * Pushes to origin
+ * Creates a draft pre-release on GitHub with all artifacts attached:
+   - `.tgz` and `.zip` archives
+   - `.sig` GPG detached signatures
+   - `.sha256` checksum file
+
+**Publish** (`-p` or `--publish`):
+Finds an existing draft release on GitHub and marks it as published.
+Shows the attached assets and asks for confirmation before publishing.
+
+**Verify** (`--verify`):
+Checks existing artifacts in the dist-staging directory:
+
+ * Confirms all expected archives are present
+ * Validates GPG signatures against their `.sig` files
+ * Verifies SHA256 checksums against the `.sha256` file
+ * Prints a pass/fail summary
+
+**Refresh OpenSSL** (`--refresh-openssl`):
+Updates the Windows OpenSSL binaries in `distro/windows/win32/` and
+`distro/windows/win64/`. Looks for the latest `openssl-*.zip` in `$HOME`
+(produced by `build_openssl_v2.sh`), or accepts a specific path:
+
+    ./build/build-dist-v2.sh --refresh-openssl=/path/to/openssl-3.6.0.zip
+
+### All Options
+
+```
+Build options:
+  --version=X       Set version string (default: auto-detect)
+  --bump=LEVEL      Auto-bump: major, minor, or patch (default: patch)
+  --dist-root=X     Output staging directory (default: dist-staging)
+  --src-root=X      Git source root (default: .)
+  --bin-dest=X      Where to place final archives (default: .)
+  --no-windows      Skip Windows builds
+  --no-unix         Skip Unix build
+  --no-compress     Skip archive creation (staging only)
+  --sign            GPG-sign archives and generate SHA256 checksums
+  --dist-clean      Remove DIST_ROOT without prompting
+
+Release options:
+  --draft           Build, sign, and create a draft pre-release on GitHub
+  -p, --publish     Publish an existing draft release on GitHub
+  --force           Skip dirty-tree and confirmation checks
+
+Maintenance options:
+  --verify              Verify GPG signatures and SHA256 checksums
+  --refresh-openssl     Update Windows OpenSSL binaries from $HOME
+  --refresh-openssl=X   Update from a specific zip file
+
+Other:
+  --dry-run         Show what would happen without doing it
+  -h, --help        Show help
+```
+
+### Prerequisites
+
+Required:
+
+ * `git`, `sed`, `tar`, `zip` -- for building distributions
+ * `gpg` -- for signing (required with `--sign` and `--draft`)
+ * `gh` -- GitHub CLI (required for `--draft` and `--publish`)
+
+Optional:
+
+ * `python3` with the `markdown` module -- converts .md to .html for Windows
+ * `unix2dos` -- converts line endings for Windows text files
+
+The script checks for all prerequisites at startup and provides
+platform-specific install commands (Homebrew on macOS, apt/dnf on Linux).
+
+Release Checklist
+---
+
+Before tagging a release, verify:
+
+ * ChangeLog updated with version, date, and feature changes
+ * All CI checks passing on master
+ * Windows OpenSSL binaries are current (`--refresh-openssl`)
+
+Typical release workflow:
+
+    # 1. Update OpenSSL binaries if needed
+    ./build/build-dist-v2.sh --refresh-openssl
+    git add distro/windows/ && git commit -m "Update OpenSSL to 3.x.x"
+
+    # 2. Build, sign, and create draft release
+    ./build/build-dist-v2.sh --draft --dist-clean
+
+    # 3. Verify artifacts
+    ./build/build-dist-v2.sh --verify
+
+    # 4. Test the draft release, then publish
+    ./build/build-dist-v2.sh -p
+
+Using the original buildscript
 ---
 
 build/build-dist.sh prepares a release-ready tarball from the current source
