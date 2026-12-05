@@ -68,6 +68,11 @@ Performs a full build with GPG signing (auto-enabled), then:
    - `.sig` GPG detached signatures
    - `.sha256` checksum file
 
+Reruns are safe: if a draft release already exists for the tag, `--draft`
+updates its title and notes and replaces the attached assets instead of
+failing. If the existing release has been published (is no longer a draft),
+the script warns and asks for confirmation before overwriting.
+
 **Publish** (`-p` or `--publish`):
 Finds an existing draft release on GitHub and marks it as published.
 Shows the attached assets and asks for confirmation before publishing.
@@ -93,17 +98,19 @@ Updates the Windows OpenSSL binaries in `distro/windows/win32/` and
 Build options:
   --version=X       Set version string (default: auto-detect)
   --bump=LEVEL      Auto-bump: major, minor, or patch (default: patch)
-  --dist-root=X     Output staging directory (default: dist-staging)
+  --dist-root=X     Base output directory (default: dist-staging); version is
+                    appended automatically (e.g. dist-staging-3.2.8)
   --src-root=X      Git source root (default: .)
   --bin-dest=X      Where to place final archives (default: .)
   --no-windows      Skip Windows builds
   --no-unix         Skip Unix build
   --no-compress     Skip archive creation (staging only)
   --sign            GPG-sign archives and generate SHA256 checksums
-  --dist-clean      Remove DIST_ROOT without prompting
+  --dist-clean      Full wipe of DIST_ROOT (default: incremental clean that
+                    preserves build logs and only removes staging subdirs)
 
 Release options:
-  --draft           Build, sign, and create a draft pre-release on GitHub
+  --draft           Build, sign, and create/update a draft pre-release on GitHub
   -p, --publish     Publish an existing draft release on GitHub
   --force           Skip dirty-tree and confirmation checks
 

@@ -136,18 +136,21 @@ Usage: ./build/build-dist-v2.sh [OPTIONS]
 Build options:
   --version=X       Set version string (default: auto-detect from ChangeLog/tags)
   --bump=LEVEL      Auto-bump version: major, minor, or patch (default: patch)
-  --dist-root=X     Output staging directory (default: dist-staging)
+  --dist-root=X     Base output directory (default: dist-staging); version is
+                    appended automatically (e.g. dist-staging-3.2.8)
   --src-root=X      Git source root (default: .)
   --bin-dest=X      Where to place final archives (default: .)
   --no-windows      Skip Windows builds
   --no-unix         Skip Unix build
   --no-compress     Skip archive creation (staging only)
   --sign            GPG-sign archives and generate SHA256 checksums
-  --dist-clean      Remove DIST_ROOT without prompting
+  --dist-clean      Full wipe of DIST_ROOT (default: incremental clean that
+                    preserves build logs and only removes staging subdirs)
 
 Release options:
-  --draft           Build, sign, and create a draft pre-release on GitHub
-                    (automatically enables --sign; requires gpg and gh)
+  --draft           Build, sign, and create/update a draft pre-release on
+                    GitHub (automatically enables --sign; requires gpg and gh;
+                    reruns update an existing draft instead of failing)
   -p, --publish     Publish an existing draft release on GitHub
   --force           Skip dirty-tree and confirmation checks
 
@@ -370,34 +373,36 @@ auto_detect_version() {
 
     if [[ -n "$VERSION" ]]; then
         info "Explicit version: ${BOLD}${VERSION}${RESET}"
-        return
+    else
+        local latest_tag unreleased
+        latest_tag=$(get_latest_tag_version)
+        [[ -z "$latest_tag" ]] && die "No version tags found and no --version specified"
+
+        info "Latest tag: ${BOLD}v${latest_tag}${RESET}"
+        local commits_since
+        commits_since=$(git rev-list "v${latest_tag}"..HEAD --count 2>/dev/null || echo "?")
+        info "Commits since tag: ${commits_since}"
+
+        # Strategy 1: Check ChangeLog for an unreleased version
+        unreleased=$(get_changelog_unreleased)
+        if [[ -n "$unreleased" && -z "$BUMP" ]]; then
+            VERSION="$unreleased"
+            info "Detected from ChangeLog: ${BOLD}${VERSION}${RESET} (no matching tag)"
+        # Strategy 2: HEAD is exactly at the latest tag — use that version
+        elif [[ "$commits_since" == "0" && -z "$BUMP" ]]; then
+            VERSION="$latest_tag"
+            info "HEAD is at tag v${VERSION}"
+        # Strategy 3: Bump from latest tag
+        else
+            local level="${BUMP:-patch}"
+            VERSION=$(bump_version "$latest_tag" "$level")
+            info "Bumped ${level} from ${latest_tag}: ${BOLD}${VERSION}${RESET}"
+        fi
     fi
 
-    local latest_tag unreleased
-    latest_tag=$(get_latest_tag_version)
-
-    if [[ -z "$latest_tag" ]]; then
-        die "No version tags found and no --version specified"
-    fi
-
-    info "Latest tag: ${BOLD}v${latest_tag}${RESET}"
-
-    local commits_since
-    commits_since=$(git rev-list "v${latest_tag}"..HEAD --count 2>/dev/null || echo "?")
-    info "Commits since tag: ${commits_since}"
-
-    # Strategy 1: Check ChangeLog for an unreleased version
-    unreleased=$(get_changelog_unreleased)
-    if [[ -n "$unreleased" && -z "$BUMP" ]]; then
-        VERSION="$unreleased"
-        info "Detected from ChangeLog: ${BOLD}${VERSION}${RESET} (no matching tag)"
-        return
-    fi
-
-    # Strategy 2: Bump from latest tag
-    local level="${BUMP:-patch}"
-    VERSION=$(bump_version "$latest_tag" "$level")
-    info "Bumped ${level} from ${latest_tag}: ${BOLD}${VERSION}${RESET}"
+    # Append version to DIST_ROOT for per-version isolation
+    DIST_ROOT="${DIST_ROOT}-${VERSION}"
+    info "Dist root: ${BOLD}${DIST_ROOT}${RESET}"
 }
 
 # ── Dist clean ───────────────────────────────────────────────────────────────
@@ -405,12 +410,17 @@ dist_clean() {
     section "Preparing Build Directory"
 
     if [[ -e "$DIST_ROOT" ]]; then
-        confirm "Remove existing DIST_ROOT at: '$DIST_ROOT' ?" "$DISTCLEAN"
-        rm -rf "$DIST_ROOT" || die "dist_clean failed to rm"
-        ok "Removed old ${DIST_ROOT}"
+        if [[ -n "$DISTCLEAN" ]]; then
+            rm -rf "$DIST_ROOT" || die "dist_clean failed to rm"
+            ok "Removed ${DIST_ROOT}"
+        else
+            # Incremental: clean staging subdirs for a fresh rebuild;
+            # archives get overwritten, build logs (timestamped) accumulate
+            rm -rf "$DIST_ROOT/unix" "$DIST_ROOT/win32" "$DIST_ROOT/win64"
+            ok "Cleaned staging directories in ${DIST_ROOT}"
+        fi
     fi
 
-    # Remove any leftover test PKI
     if [[ -d "easyrsa3/pki" ]]; then
         warn "Found test pki directory, removing..."
         rm -rf easyrsa3/pki
@@ -753,31 +763,63 @@ create_draft_release() {
     local notes
     notes=$(get_release_notes "$VERSION")
 
-    info "Creating draft pre-release on GitHub..."
+    # Check if a release already exists for this tag
+    local existing_release=""
+    local is_draft=""
+    if gh release view "$tag" &>/dev/null; then
+        existing_release=true
+        is_draft=$(gh release view "$tag" --json isDraft -q .isDraft 2>/dev/null)
+    fi
 
-    # Build the gh command arguments
-    local gh_args=(
-        gh release create "$tag"
-        --draft
-        --prerelease
-        --title "EasyRSA ${VERSION}"
-        --notes "$notes"
-    )
+    if [[ "$existing_release" == true ]]; then
+        if [[ "$is_draft" != "true" ]]; then
+            warn "Release ${tag} exists and is published (not a draft)"
+            confirm "Overwrite published release ${tag}?" ""
+        else
+            info "Existing draft release found for ${tag} — updating"
+        fi
 
-    # Append each asset
-    for f in "${assets[@]}"; do
-        gh_args+=("$f")
-    done
+        # Update title and notes on the existing release
+        gh release edit "$tag" \
+            --title "EasyRSA ${VERSION}" \
+            --notes "$notes" \
+            || die "gh release edit failed"
+        ok "Updated release metadata for ${tag}"
 
-    if "${gh_args[@]}"; then
-        ok "Draft pre-release created: ${tag}"
-        local url
-        url=$(gh release view "$tag" --json url -q .url 2>/dev/null || echo "")
-        if [[ -n "$url" ]]; then
-            info "Review at: ${BOLD}${url}${RESET}"
+        # Upload assets with --clobber to replace existing ones
+        if (( ${#assets[@]} > 0 )); then
+            gh release upload "$tag" --clobber "${assets[@]}" \
+                || die "gh release upload failed"
+            ok "Uploaded ${#assets[@]} assets to ${tag}"
         fi
     else
-        die "gh release create failed"
+        info "Creating draft pre-release on GitHub..."
+
+        # Build the gh command arguments
+        local gh_args=(
+            gh release create "$tag"
+            --draft
+            --prerelease
+            --title "EasyRSA ${VERSION}"
+            --notes "$notes"
+        )
+
+        # Append each asset
+        for f in "${assets[@]}"; do
+            gh_args+=("$f")
+        done
+
+        if "${gh_args[@]}"; then
+            ok "Draft pre-release created: ${tag}"
+        else
+            die "gh release create failed"
+        fi
+    fi
+
+    local url
+    url=$(gh release view "$tag" --json url -q .url 2>/dev/null || echo "")
+    if [[ -n "$url" ]]; then
+        info "Review at: ${BOLD}${url}${RESET}"
     fi
 }
 
@@ -1071,6 +1113,7 @@ build_summary() {
 run_build() {
     if [[ "$DRY_RUN" == true ]]; then
         section "Dry Run — would perform these steps"
+        info "Dist root: ${DIST_ROOT}"
         [[ "$SKIP_UNIX" == false ]] && info "Stage Unix distribution"
         [[ "$SKIP_WIN"  == false ]] && info "Stage Windows distributions (win32, win64)"
         [[ "$SKIP_TAR"  == false ]] && info "Create Unix tarball"
